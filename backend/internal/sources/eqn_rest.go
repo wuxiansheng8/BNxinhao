@@ -17,15 +17,43 @@ import (
 
 // eqnRESTItem 匹配 EQN 官方 REST API (/public/v1/news) 真实返回结构 {items: [...]}。
 type eqnRESTItem struct {
-	No        int64    `json:"no"`
-	Time      string   `json:"time"`       // RFC3339，如 "2026-10-22T13:40:05.217Z"
-	Channels  []string `json:"channels"`
-	Source    string   `json:"source"`     // 如 "Binance EN", "Upbit"
-	ZH        string   `json:"zh"`
-	EN        string   `json:"en"`
-	Coins     []string `json:"coins"`
-	URL       string   `json:"url"`
-	SourceURL string   `json:"source_url"`
+	No        int64           `json:"no"`
+	Time      string          `json:"time"` // RFC3339，如 "2026-10-22T13:40:05.217Z"
+	Channels  []string        `json:"channels"`
+	Source    string          `json:"source"` // 如 "Binance EN", "Upbit"
+	ZH        string          `json:"zh"`
+	EN        string          `json:"en"`
+	Coins     []string        `json:"coins"`
+	URL       string          `json:"url"`
+	SourceURL string          `json:"source_url"`
+	AI        json.RawMessage `json:"ai"`
+}
+
+// extractEqnAISummary 安全提取 EQN ai.summary.points 文本，用于兜底提取标题未列币种的批量下架合约（如 PNUTUSDT/LYNUSDT/GUAUSDT）。
+func extractEqnAISummary(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var ai struct {
+		Summary *struct {
+			Points []struct {
+				EN string `json:"en"`
+				ZH string `json:"zh"`
+			} `json:"points"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(raw, &ai); err != nil || ai.Summary == nil || len(ai.Summary.Points) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(ai.Summary.Points))
+	for _, p := range ai.Summary.Points {
+		if s := strings.TrimSpace(p.EN); s != "" {
+			parts = append(parts, s)
+		} else if s := strings.TrimSpace(p.ZH); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 type eqnRESTResp struct {
@@ -207,6 +235,9 @@ func (e *EqnREST) pollChannel(ctx context.Context, ch string, out chan<- domain.
 		bodyText := strings.TrimSpace(it.Source)
 		if it.ZH != "" && it.ZH != title {
 			bodyText = strings.TrimSpace(bodyText + " " + it.ZH)
+		}
+		if aiSummary := extractEqnAISummary(it.AI); aiSummary != "" {
+			bodyText = strings.TrimSpace(bodyText + "\n" + aiSummary)
 		}
 
 		e.mu.Lock()

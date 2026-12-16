@@ -53,3 +53,50 @@ func TestNormalizeUpbitEventStatus_FailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractEqnAISummary_BatchDelistGUA(t *testing.T) {
+	raw := []byte(`{
+		"items": [
+			{
+				"no": 22858,
+				"time": "2026-12-15T11:14:52.975Z",
+				"channels": ["main", "binance"],
+				"source": "Binance EN",
+				"zh": "币安合约将下架多个USDⓈ-M永续合约",
+				"en": "Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts",
+				"coins": [],
+				"ai": {
+					"summary": {
+						"type": "delisting",
+						"points": [
+							{
+								"zh": "12-16 11:30 (UTC) 对 PNUTUSDT 平仓，12-17 09:00 (UTC) 对 LYNUSDT、GUAUSDT 平仓",
+								"en": "12-16 11:30 (UTC): USDⓈ-M PNUTUSDT perpetual contracts will be closed; 12-17 09:00 (UTC): LYNUSDT and GUAUSDT perpetual contracts will be closed."
+							}
+						]
+					}
+				}
+			}
+		]
+	}`)
+	items, err := parseEqnRESTPayload(raw)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("parseEqnRESTPayload failed: err=%v len=%d", err, len(items))
+	}
+	summary := extractEqnAISummary(items[0].AI)
+	if summary == "" || len(summary) < 20 {
+		t.Fatalf("expected non-empty AI summary, got %q", summary)
+	}
+	for _, want := range []string{"PNUTUSDT", "LYNUSDT", "GUAUSDT"} {
+		found := false
+		for i := 0; i+len(want) <= len(summary); i++ {
+			if summary[i:i+len(want)] == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected %s in extracted AI summary, got %q", want, summary)
+		}
+	}
+}
