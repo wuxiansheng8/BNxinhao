@@ -47,8 +47,15 @@
       </el-table-column>
     </el-table>
 
-    <!-- 4-Tab 策略编辑抽屉 -->
-    <el-drawer v-model="drawerVisible" :title="editing.id ? '编辑策略' : '新增策略'" size="620px">
+    <!-- 4-Tab 策略编辑居中大对话框（append-to-body 避免受液态玻璃 backdrop-filter 裁切） -->
+    <el-dialog
+      v-model="drawerVisible"
+      :title="editing.id ? '编辑策略' : '新增策略'"
+      width="740px"
+      top="6vh"
+      append-to-body
+      destroy-on-close
+    >
       <el-form label-width="135px" label-position="left">
         <el-form-item label="策略名称">
           <el-input v-model="editing.name" placeholder="例如：策略3 Upbit 仅 KRW 上新" />
@@ -223,7 +230,7 @@
         <el-button @click="drawerVisible = false">取消</el-button>
         <el-button type="primary" @click="saveDrawer">保存策略</el-button>
       </template>
-    </el-drawer>
+    </el-dialog>
   </div>
 </template>
 

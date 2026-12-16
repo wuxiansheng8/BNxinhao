@@ -233,6 +233,7 @@
       v-model="accDialogVisible"
       :title="accForm.id ? `编辑币安账户 · ${accForm.name}` : '＋ 添加币安实盘账户'"
       width="560px"
+      append-to-body
       destroy-on-close
     >
       <el-alert
