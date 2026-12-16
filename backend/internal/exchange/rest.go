@@ -180,14 +180,16 @@ func (b *BinanceREST) FetchUSDTFuturesRules(ctx context.Context) ([]domain.Symbo
 	}
 	var info struct {
 		Symbols []struct {
-			Symbol            string `json:"symbol"`
-			BaseAsset         string `json:"baseAsset"`
-			QuoteAsset        string `json:"quoteAsset"`
-			MarginAsset       string `json:"marginAsset"`
-			ContractType      string `json:"contractType"`
-			Status            string `json:"status"`
-			PricePrecision    int    `json:"pricePrecision"`
-			QuantityPrecision int    `json:"quantityPrecision"`
+			Symbol            string   `json:"symbol"`
+			BaseAsset         string   `json:"baseAsset"`
+			QuoteAsset        string   `json:"quoteAsset"`
+			MarginAsset       string   `json:"marginAsset"`
+			ContractType      string   `json:"contractType"`
+			Status            string   `json:"status"`
+			UnderlyingType    string   `json:"underlyingType"`
+			UnderlyingSubType []string `json:"underlyingSubType"`
+			PricePrecision    int      `json:"pricePrecision"`
+			QuantityPrecision int      `json:"quantityPrecision"`
 			Filters           []struct {
 				FilterType string `json:"filterType"`
 				TickSize   string `json:"tickSize"`
@@ -203,8 +205,8 @@ func (b *BinanceREST) FetchUSDTFuturesRules(ctx context.Context) ([]domain.Symbo
 
 	out := make([]domain.SymbolRule, 0, len(info.Symbols))
 	for _, s := range info.Symbols {
-		// DEC-04 严格过滤
-		if s.QuoteAsset != "USDT" || s.MarginAsset != "USDT" || s.ContractType != "PERPETUAL" || s.Status != "TRADING" {
+		// DEC-04 严格过滤：仅做纯加密货币 USDT 本位永续合约，彻底排除交割、USDC 及股票/大宗商品/指数等 TradFi 合约
+		if !isAllowedCryptoUSDTPerp(s.QuoteAsset, s.MarginAsset, s.ContractType, s.Status, s.UnderlyingType, s.UnderlyingSubType) {
 			continue
 		}
 		rule := domain.SymbolRule{
@@ -232,6 +234,28 @@ func (b *BinanceREST) FetchUSDTFuturesRules(ctx context.Context) ([]domain.Symbo
 		out = append(out, rule)
 	}
 	return out, nil
+}
+
+// isAllowedCryptoUSDTPerp 严格校验 DEC-04：仅放行纯加密货币(COIN) USDT 本位永续合约，排除股票(EQUITY/STOCK)、大宗商品、指数及 TradFi 合约。
+func isAllowedCryptoUSDTPerp(quoteAsset, marginAsset, contractType, status, underlyingType string, subTypes []string) bool {
+	if quoteAsset != "USDT" || marginAsset != "USDT" || contractType != "PERPETUAL" || status != "TRADING" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(underlyingType), "COIN") {
+		return false
+	}
+	for _, st := range subTypes {
+		low := strings.ToLower(strings.TrimSpace(st))
+		if strings.Contains(low, "stock") ||
+			strings.Contains(low, "equity") ||
+			strings.Contains(low, "tradfi") ||
+			strings.Contains(low, "commodity") ||
+			strings.Contains(low, "forex") ||
+			strings.Contains(low, "etf") {
+			return false
+		}
+	}
+	return true
 }
 
 // FetchUSDTSpotRules 严格按 DEC-04 过滤 USDT 现货交易对。
