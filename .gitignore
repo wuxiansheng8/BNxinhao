@@ -1,0 +1,23 @@
+# 运行数据与密钥（绝不入库）
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db.bak*
+.env
+*.key
+*.pem
+
+# 构建产物
+frontend/dist/
+frontend/node_modules/
+backend/webembed/dist/*
+!backend/webembed/dist/.gitkeep
+sniper
+sniper.exe
+
+# IDE 与系统文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

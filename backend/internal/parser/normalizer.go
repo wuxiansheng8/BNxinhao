@@ -1,0 +1,354 @@
+package parser
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/domain"
+)
+
+var (
+	reParensTicker = regexp.MustCompile(`\(([A-Z0-9]{2,15})\)`)
+	rePairQuote    = regexp.MustCompile(`\b([A-Z0-9]{2,15})/(USDT|BTC|ETH|KRW|TRY|BRL|FDUSD|USDC|BNB|EUR)\b`)
+	reFuturesPair  = regexp.MustCompile(`\b([A-Z0-9]{2,15})USDT\b`)
+	reMarketsWord  = regexp.MustCompile(`\b(KRW|USDT|BTC|ETH)\b`)
+	reMultiLineKo  = regexp.MustCompile(`(?i)([A-Z0-9]{2,15})\s*\(([^)]*(?:KRW|USDT|BTC|ETH)[^)]*)\)`)
+	reWillListEn   = regexp.MustCompile(`(?i)(?:will\s+list|new\s+cryptocurrency\s+listing|market\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
+	reWillDelistEn = regexp.MustCompile(`(?i)(?:will\s+delist|notice\s+of\s+delisting|removal\s+of\s+trading\s+pairs|will\s+remove)\s+([A-Z0-9,\s()/-]+)`)
+)
+
+var stopWords = map[string]bool{
+	"KRW": true, "USDT": true, "BTC": true, "ETH": true, "USD": true,
+	"NEW": true, "THE": true, "AND": true, "FOR": true, "WITH": true,
+	"SPOT": true, "FUTURES": true, "PERPETUAL": true, "CONTRACT": true,
+	"UPBIT": true, "BINANCE": true, "BITHUMB": true, "MARKET": true,
+	"MARKETS": true, "TRADING": true, "PAIR": true, "PAIRS": true,
+	"WILL": true, "LIST": true, "DELIST": true, "ADD": true, "ADDS": true,
+	"ALPHA": true, "MARGIN": true, "LOAN": true, "EARN": true,
+	"UTC": true, "KST": true, "AM": true, "PM": true, "AT": true,
+	"ON": true, "IN": true, "TO": true, "BY": true, "OF": true, "FROM": true,
+	"SEED": true, "TAG": true, "APPLIED": true, "NOTICE": true, "SUPPORT": true,
+}
+
+// Normalize 将任意渠道的 RawMessage 解析并按单币种拆分为标准事件切片。
+func Normalize(raw domain.RawMessage) []domain.NormalizedEvent {
+	parsedAt := time.Now()
+	text := strings.TrimSpace(raw.Title + "\n" + raw.Body)
+	lower := strings.ToLower(text)
+	titleLower := strings.ToLower(raw.Title)
+
+	venue := detectVenue(raw.VenueHint, lower)
+	if venue == "" {
+		return nil
+	}
+
+	evType, scope, targetType := classifyEvent(venue, titleLower, lower)
+	if evType == domain.EventOther || evType == domain.EventMaintenance {
+		return []domain.NormalizedEvent{
+			buildEvent(raw, venue, evType, scope, targetType, "", nil, false, parsedAt),
+		}
+	}
+
+	// 尝试针对“多币种各自对应不同市场”的场景独立拆分（如 AAA(KRW), BBB(KRW, USDT)）
+	coinMarkets := extractPerAssetMarkets(raw.Title, raw.Body, raw.CoinsHint, evType, targetType)
+	if len(coinMarkets) == 0 {
+		return []domain.NormalizedEvent{
+			buildEvent(raw, venue, evType, scope, targetType, "", extractGlobalMarkets(text), false, parsedAt),
+		}
+	}
+
+	out := make([]domain.NormalizedEvent, 0, len(coinMarkets))
+	for _, cm := range coinMarkets {
+		complete := true
+		if evType == domain.EventListing && len(cm.Markets) == 0 {
+			complete = false
+		}
+		out = append(out, buildEvent(raw, venue, evType, scope, targetType, cm.Asset, cm.Markets, complete, parsedAt))
+	}
+	return out
+}
+
+func buildEvent(
+	raw domain.RawMessage,
+	venue string,
+	evType domain.EventType,
+	scope, targetType, asset string,
+	markets []string,
+	marketComplete bool,
+	parsedAt time.Time,
+) domain.NormalizedEvent {
+	pub := raw.PublishedAt.UTC()
+	if pub.IsZero() {
+		pub = raw.ReceivedAt.UTC()
+	}
+	// 采用 30 分钟时间窗口指纹替代自然日拼接，防止跨午夜重复触发且避免同日两次不同公告误合并
+	bucket := pub.Unix() / 1800
+	uid := fmt.Sprintf("%s:%s:%s:%s:%d", venue, evType, scope, asset, bucket)
+	if asset == "" {
+		uid = fmt.Sprintf("%s:%s:%s:NOASSET:%d", venue, evType, scope, pub.UnixMilli())
+	}
+	return domain.NormalizedEvent{
+		EventUID:        uid,
+		SourceMessageID: raw.SourceMessageID,
+		Source:          raw.Source,
+		Venue:           venue,
+		EventType:       evType,
+		MarketScope:     scope,
+		TargetType:      targetType,
+		QuoteMarkets:    markets,
+		Asset:           asset,
+		EventStatus:     raw.EventStatus,
+		Title:           raw.Title,
+		URL:             raw.URL,
+		MarketComplete:  marketComplete,
+		PublishedAt:     pub,
+		ReceivedAt:      raw.ReceivedAt,
+		ParsedAt:        parsedAt,
+	}
+}
+
+func detectVenue(hint, lower string) string {
+	if hint != "" {
+		return strings.ToUpper(hint)
+	}
+	switch {
+	case strings.Contains(lower, "upbit"):
+		return "UPBIT"
+	case strings.Contains(lower, "bithumb"):
+		return "BITHUMB"
+	case strings.Contains(lower, "binance"):
+		return "BINANCE"
+	default:
+		return ""
+	}
+}
+
+func classifyEvent(venue, titleLower, fullLower string) (domain.EventType, string, string) {
+	// 0. 优先排除上币纪念空投、交易大赛、营销活动（如 Bithumb "원화 마켓 추가 기념 에어드랍 이벤트"）
+	promoKw := []string{
+		"이벤트", "에어드랍", "기념", "airdrop", "competition", "campaign",
+		"giveaway", "learn & earn", "learn and earn", "tournament", "promotion",
+	}
+	for _, kw := range promoKw {
+		if strings.Contains(titleLower, kw) {
+			return domain.EventOther, "ASSET_WIDE", "ASSET_WIDE"
+		}
+	}
+	if strings.Contains(fullLower, "categories:") && strings.Contains(fullLower, "이벤트") && !strings.Contains(fullLower, "마켓추가") {
+		return domain.EventOther, "ASSET_WIDE", "ASSET_WIDE"
+	}
+
+	// 1. 排除维护、充提暂停、理财、观察标签等干扰公告
+	maintenanceKw := []string{
+		"maintenance", "suspend", "suspension", "deposit", "withdrawal",
+		"입출금", "점검", "네트워크", "업그레이드", "margin", "earn", "simple earn",
+		"loan", "vip loan", "leverage", "funding rate", "adds ", "will add",
+		"monitoring tag", "유의종목", "투자유의", "warning",
+	}
+	// 注意：仅当不是明确上新/下架时拦截；若标题明确包含 투자유의 / monitoring tag 归为 WARNING
+	if strings.Contains(titleLower, "monitoring tag") || strings.Contains(titleLower, "투자유의") || strings.Contains(titleLower, "거래유의") {
+		return domain.EventWarning, "ASSET_WIDE", "ASSET_WIDE"
+	}
+	// Binance Adds ABC/TRY 等非首次上新明确忽略
+	if venue == "BINANCE" && (strings.Contains(titleLower, "adds ") || strings.Contains(titleLower, "new trading pair")) &&
+		!strings.Contains(titleLower, "will list") && !strings.Contains(titleLower, "will launch") {
+		return domain.EventOther, "SPOT", "SPOT_PAIR"
+	}
+	for _, kw := range maintenanceKw {
+		if strings.Contains(titleLower, kw) &&
+			!strings.Contains(titleLower, "will list") &&
+			!strings.Contains(titleLower, "will delist") &&
+			!(strings.Contains(titleLower, "신규") && strings.Contains(titleLower, "거래지원")) &&
+			!(strings.Contains(titleLower, "거래지원") && strings.Contains(titleLower, "종료")) {
+			return domain.EventMaintenance, "ASSET_WIDE", "ASSET_WIDE"
+		}
+	}
+
+	// 2. 下架判定（先判仅删个别交易对 vs 全面/合约下架）
+	if strings.Contains(titleLower, "remove trading pair") ||
+		strings.Contains(titleLower, "removal of spot trading pair") ||
+		strings.Contains(titleLower, "will remove") {
+		// 仅移除如 ABC/BTC 等个别现货交易对，除非明确写 delist token/contract
+		if !strings.Contains(titleLower, "delist") && !strings.Contains(titleLower, "perpetual") {
+			return domain.EventDelistPair, "SPOT", "SPOT_PAIR"
+		}
+	}
+	if strings.Contains(titleLower, "delist") ||
+		(strings.Contains(titleLower, "거래지원") && strings.Contains(titleLower, "종료")) ||
+		strings.Contains(titleLower, "상장폐지") ||
+		strings.Contains(fullLower, "will delist") {
+		if strings.Contains(titleLower, "futures") || strings.Contains(titleLower, "perpetual") || strings.Contains(titleLower, "usdt-m") || strings.Contains(titleLower, "usdⓢ-m") {
+			return domain.EventDelisting, "FUTURES", "FUTURES_CONTRACT"
+		}
+		if strings.Contains(titleLower, "spot") || rePairQuote.MatchString(titleLower) {
+			return domain.EventDelisting, "SPOT", "SPOT_PAIR"
+		}
+		return domain.EventDelisting, "ASSET_WIDE", "ASSET_WIDE"
+	}
+
+	// 3. 上新判定（兼容韩文“신규 디지털 자산 거래지원 안내”等中间带定语的标题）
+	if strings.Contains(titleLower, "will list") ||
+		strings.Contains(titleLower, "new cryptocurrency listing") ||
+		(strings.Contains(titleLower, "신규") && strings.Contains(titleLower, "거래지원")) ||
+		strings.Contains(titleLower, "마켓 추가") ||
+		strings.Contains(titleLower, "디지털 자산 추가") ||
+		strings.Contains(titleLower, "market support") ||
+		strings.Contains(titleLower, "will launch") {
+		if strings.Contains(titleLower, "futures") || strings.Contains(titleLower, "perpetual") {
+			return domain.EventListing, "FUTURES", "FUTURES_CONTRACT"
+		}
+		return domain.EventListing, "SPOT", "SPOT_PAIR"
+	}
+
+	return domain.EventOther, "ASSET_WIDE", "ASSET_WIDE"
+}
+
+type assetMarket struct {
+	Asset   string
+	Markets []string
+}
+
+func extractPerAssetMarkets(title, body string, hints []string, evType domain.EventType, targetType string) []assetMarket {
+	combined := title + "\n" + body
+
+	// 1. 优先尝试匹配多币种显式对应格式，例如 "XYZ (KRW, USDT), ABC (KRW)"
+	if matches := reMultiLineKo.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
+		seen := make(map[string]map[string]bool)
+		order := make([]string, 0)
+		for _, m := range matches {
+			asset := strings.ToUpper(strings.TrimSpace(m[1]))
+			if stopWords[asset] {
+				continue
+			}
+			mkts := extractGlobalMarkets(m[2])
+			if _, ok := seen[asset]; !ok {
+				seen[asset] = make(map[string]bool)
+				order = append(order, asset)
+			}
+			for _, mk := range mkts {
+				seen[asset][mk] = true
+			}
+		}
+		if len(order) > 0 {
+			res := make([]assetMarket, 0, len(order))
+			for _, a := range order {
+				mkList := make([]string, 0, len(seen[a]))
+				for mk := range seen[a] {
+					mkList = append(mkList, mk)
+				}
+				sort.Strings(mkList)
+				res = append(res, assetMarket{Asset: a, Markets: mkList})
+			}
+			return res
+		}
+	}
+
+	// 2. 提取单/多币种并关联整篇市场（确保仅在非多币种混合市场时使用整篇市场）
+	assets := extractAssets(title, body, hints, evType, targetType)
+	if len(assets) == 0 {
+		return nil
+	}
+	markets := extractGlobalMarkets(combined)
+	res := make([]assetMarket, 0, len(assets))
+	for _, a := range assets {
+		res = append(res, assetMarket{Asset: a, Markets: markets})
+	}
+	return res
+}
+
+func hasLetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAssets(title, body string, hints []string, evType domain.EventType, targetType string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(sym string) {
+		sym = strings.ToUpper(strings.TrimSpace(sym))
+		if sym == "" || stopWords[sym] || len(sym) < 2 || len(sym) > 15 || !hasLetter(sym) {
+			return
+		}
+		for i := 0; i < len(sym); i++ {
+			c := sym[i]
+			if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+				return
+			}
+		}
+		if !seen[sym] {
+			seen[sym] = true
+			out = append(out, sym)
+		}
+	}
+
+	// 括号内的 Ticker，如 "Binance Will List XYZ (XYZ)" 或 "신규 거래지원 안내 (XYZ)"
+	for _, m := range reParensTicker.FindAllStringSubmatch(title, -1) {
+		add(m[1])
+	}
+	// 交易对如 ABC/USDT 或 ABCUSDT
+	for _, m := range rePairQuote.FindAllStringSubmatch(title, -1) {
+		add(m[1])
+	}
+	if targetType == "FUTURES_CONTRACT" {
+		for _, m := range reFuturesPair.FindAllStringSubmatch(title, -1) {
+			add(m[1])
+		}
+	}
+	// 仅当括号和明确交易对未提取到币种时，才走无括号英文标题兜底切词（避免扫入后续句子大写词或年份数字）
+	if len(out) == 0 {
+		var reTitle *regexp.Regexp
+		if evType == domain.EventListing {
+			reTitle = reWillListEn
+		} else if evType == domain.EventDelisting {
+			reTitle = reWillDelistEn
+		}
+		if reTitle != nil {
+			if m := reTitle.FindStringSubmatch(title); len(m) > 1 {
+				parts := regexp.MustCompile(`[\s,/()\-:]+`).Split(m[1], -1)
+				for _, p := range parts {
+					if p != "" && p == strings.ToUpper(p) {
+						add(p)
+					}
+				}
+			}
+		}
+	}
+
+	// 若标题未匹配到，补充正文括号或 EQN coins_included
+	if len(out) == 0 {
+		for _, m := range reParensTicker.FindAllStringSubmatch(body, 5) {
+			add(m[1])
+		}
+		for _, h := range hints {
+			add(h)
+		}
+	}
+	return out
+}
+
+func extractGlobalMarkets(text string) []string {
+	seen := make(map[string]bool)
+	up := strings.ToUpper(text)
+	for _, m := range reMarketsWord.FindAllString(up, -1) {
+		seen[m] = true
+	}
+	if strings.Contains(text, "원화") {
+		seen["KRW"] = true
+	}
+	if strings.Contains(text, "테더") {
+		seen["USDT"] = true
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

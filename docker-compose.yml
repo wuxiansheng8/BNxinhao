@@ -1,0 +1,20 @@
+services:
+  sniper:
+    image: ghcr.io/wuxiansheng8/bnxinhao:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bnxinhao-sniper
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${WEB_PORT:-8080}:${WEB_PORT:-8080}"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${WEB_PORT:-8080}/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

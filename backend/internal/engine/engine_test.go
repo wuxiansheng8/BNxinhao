@@ -1,0 +1,302 @@
+package engine
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shopspring/decimal"
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/config"
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/domain"
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/exchange"
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/logger"
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/store"
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/strategy"
+)
+
+func newTestEngine(t *testing.T) (*Engine, *store.Store) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "engine_test.db")
+	st, err := store.Open(&config.Config{
+		DBPath:        dbPath,
+		SQLiteSync:    "NORMAL",
+		MasterKeyHex:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		InitAdminUser: "admin",
+		InitAdminPass: "secret123",
+		JWTSecret:     "jwt-secret",
+	})
+	if err != nil {
+		t.Fatalf("open store failed: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	log := logger.New(200)
+	log.BindSink(st)
+	m := strategy.NewMatcher(nil, st.GetGlobalRisk())
+	return New(st, log, m), st
+}
+
+// TestNoDeadlock_SyncTradersAndForceClose 压测并发更新账户与强平持仓，验证 accMu/posMu 绝不发生锁顺序反转死锁。
+func TestNoDeadlock_SyncTradersAndForceClose(t *testing.T) {
+	eng, _ := newTestEngine(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	eng.posMu.Lock()
+	eng.openPos["pos_1"] = &domain.Position{
+		ID:          "pos_1",
+		AccountID:   "acc_1",
+		AccountName: "主账户",
+		Symbol:      "BTCUSDT",
+		MarketType:  "FUTURES",
+		Side:        "LONG",
+		Status:      "OPEN",
+	}
+	eng.posMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 150; i++ {
+				eng.syncTradersMemory(ctx, []domain.BinanceAccount{
+					{ID: "acc_1", Name: "主账户", Enabled: i%2 == 0},
+				})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 150; i++ {
+				_ = eng.ForceClosePosition(ctx, "pos_1", "MANUAL", "压测")
+				eng.posMu.Lock()
+				eng.openPos["pos_1"] = &domain.Position{
+					ID:          "pos_1",
+					AccountID:   "acc_1",
+					AccountName: "主账户",
+					Symbol:      "BTCUSDT",
+					MarketType:  "FUTURES",
+					Side:        "LONG",
+					Status:      "OPEN",
+				}
+				eng.posMu.Unlock()
+			}
+		}()
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("检测到并发锁死锁：syncTradersMemory 与 ForceClosePosition 在 5 秒内未完成")
+	}
+}
+
+// TestHighWaterMarkPersistenceAndTodayPnL 验证移动止盈高点持久化恢复及当日盈亏全量汇总。
+func TestHighWaterMarkPersistenceAndTodayPnL(t *testing.T) {
+	_, st := newTestEngine(t)
+	now := time.Now().UTC().UnixMilli()
+	p := &domain.Position{
+		ID:               "pos_hwm",
+		AccountID:        "acc_1",
+		AccountName:      "主账户",
+		IntentID:         "int_hwm",
+		BinanceOrderID:   "12345",
+		StrategyID:       "s1",
+		StrategyName:     "策略1",
+		EventUID:         "EV1",
+		Symbol:           "XYZUSDT",
+		BaseAsset:        "XYZ",
+		MarketType:       "FUTURES",
+		Side:             "LONG",
+		MarginType:       "CROSSED",
+		MarginUSDT:       decimal.NewFromInt(100),
+		Leverage:         3,
+		EntryPrice:       decimal.NewFromInt(1),
+		EntryQty:         decimal.NewFromInt(300),
+		RemainingQty:     decimal.NewFromInt(300),
+		HighWaterMarkPct: decimal.NewFromFloat(18.75),
+		OrderState:       domain.OrderFilled,
+		Status:           "OPEN",
+		OpenedAtMs:       now,
+		RealizedPnL:      decimal.NewFromFloat(-45.5),
+		FeeUSDT:          decimal.NewFromFloat(1.5),
+	}
+	if err := st.UpsertPositionSync(p); err != nil {
+		t.Fatalf("UpsertPositionSync failed: %v", err)
+	}
+	loaded, err := st.ListAllOpenPositions()
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("ListAllOpenPositions failed: err=%v len=%d", err, len(loaded))
+	}
+	if !loaded[0].HighWaterMarkPct.Equal(decimal.NewFromFloat(18.75)) {
+		t.Fatalf("expected persisted HWM 18.75, got %s", loaded[0].HighWaterMarkPct.String())
+	}
+	pnl, err := st.CalcTodayRealizedPnL()
+	if err != nil {
+		t.Fatalf("CalcTodayRealizedPnL failed: %v", err)
+	}
+	if !pnl.Equal(decimal.NewFromFloat(-47.0)) {
+		t.Fatalf("expected today net pnl -47.0, got %s", pnl.String())
+	}
+}
+
+// TestEarlyUserStreamBufferedBeforeEntryResponse 验证 UserStream 早于开仓下单响应到达时可被预缓存无损捕获并合成成交结果。
+func TestEarlyUserStreamBufferedBeforeEntryResponse(t *testing.T) {
+	eng, _ := newTestEngine(t)
+	cid := "bnx_early_12345"
+
+	eng.posMu.Lock()
+	eng.pendingEntries[cid] = nil
+	eng.posMu.Unlock()
+
+	// 模拟用户流在 PlaceOrder 返回前先推送了成交与手续费事件
+	eng.handleUserStreamEvent("acc_1", exchange.UserStreamEvent{
+		MarketType:      "FUTURES",
+		Symbol:          "XYZUSDT",
+		ClientOrderID:   cid,
+		OrderID:         "888999",
+		TradeID:         "t_1",
+		OrderStatus:     "FILLED",
+		ExecutedQty:     decimal.NewFromInt(200),
+		LastFilledQty:   decimal.NewFromInt(200),
+		LastFilledPrice: decimal.NewFromFloat(1.25),
+		AvgPrice:        decimal.NewFromFloat(1.25),
+		Commission:      decimal.NewFromFloat(0.12),
+		CommissionAsset: "USDT",
+		EventTimeMs:     time.Now().UTC().UnixMilli(),
+	})
+
+	synth, ok := eng.synthesizeEntryFromBufferedStream(domain.OrderIntent{
+		ClientOrderID: cid,
+		Symbol:        "XYZUSDT",
+	})
+	if !ok {
+		t.Fatal("expected synthesizeEntryFromBufferedStream to succeed from buffered UserStream event")
+	}
+	if !synth.ExecutedQty.Equal(decimal.NewFromInt(200)) || !synth.AvgPrice.Equal(decimal.NewFromFloat(1.25)) {
+		t.Fatalf("unexpected synthesized order response: %+v", synth)
+	}
+}
+
+// TestPartialCloseKeepsOpenAndCrossDayPnLByFillTime 验证：
+// 1) 平仓单仅部分成交时绝不误标 CLOSED，剩余数量保留 OPEN 继续守护；全部成交后才标 CLOSED；
+// 2) 跨自然日持仓（昨日开仓扣费、今日分批止盈且未全平）按实际成交日精确统计今日净盈亏。
+func TestPartialCloseKeepsOpenAndCrossDayPnLByFillTime(t *testing.T) {
+	eng, st := newTestEngine(t)
+	now := time.Now().UTC()
+	yesterdayMs := now.Add(-36 * time.Hour).UnixMilli()
+	todayMs := now.UnixMilli()
+
+	pos := &domain.Position{
+		ID:            "pos_cross_day",
+		AccountID:     "acc_1",
+		AccountName:   "主账户",
+		IntentID:      "int_cd",
+		StrategyID:    "s1",
+		StrategyName:  "策略1",
+		EventUID:      "EV_CD",
+		Symbol:        "ABCUSDT",
+		BaseAsset:     "ABC",
+		MarketType:    "FUTURES",
+		Side:          "LONG",
+		MarginType:    "CROSSED",
+		MarginUSDT:    decimal.NewFromInt(100),
+		Leverage:      3,
+		EntryPrice:    decimal.NewFromInt(10),
+		EntryQty:      decimal.NewFromInt(30),
+		RemainingQty:  decimal.NewFromInt(30),
+		MarkPrice:     decimal.NewFromInt(12),
+		OrderState:    domain.OrderFilled,
+		Status:        "CLOSING",
+		OpenedAtMs:    yesterdayMs,
+		RealizedPnL:   decimal.Zero,
+		FeeUSDT:       decimal.NewFromInt(2), // 昨日开仓手续费 2U
+	}
+	eng.posMu.Lock()
+	eng.openPos[pos.ID] = pos
+	eng.posMu.Unlock()
+	if err := st.UpsertPositionSync(pos); err != nil {
+		t.Fatalf("UpsertPositionSync failed: %v", err)
+	}
+
+	// 写入昨日的开仓手续费明细（2U），今日不应被重复算进今日盈亏
+	_, err := st.InsertOrderFillSync(domain.OrderFill{
+		ID:              "fill_yesterday_entry",
+		PositionID:      pos.ID,
+		ClientOrderID:   "cid_entry",
+		BinanceTradeID:  "tr_y1",
+		Price:           decimal.NewFromInt(10),
+		Qty:             decimal.NewFromInt(30),
+		RealizedPnL:     decimal.Zero,
+		Commission:      decimal.NewFromInt(2),
+		CommissionAsset: "USDT",
+		IsExit:          false,
+		FilledAtMs:      yesterdayMs,
+	})
+	if err != nil {
+		t.Fatalf("insert yesterday fill failed: %v", err)
+	}
+
+	// 1. 模拟今日平仓单仅部分成交 10 个（成交价 8U -> 实现亏损 -20U，剩余 20 个未平）
+	closed, afterPartial := eng.applyCloseOrderExecution(pos.ID, "cls_part_1", exchange.OrderResponse{
+		OrderID:     "1001",
+		Status:      "EXPIRED",
+		ExecutedQty: decimal.NewFromInt(10),
+		AvgPrice:    decimal.NewFromInt(8),
+	}, decimal.NewFromInt(8))
+	if closed {
+		t.Fatal("partial close must NOT mark position as CLOSED")
+	}
+	if afterPartial.Status != "OPEN" || !afterPartial.RemainingQty.Equal(decimal.NewFromInt(20)) {
+		t.Fatalf("expected status OPEN and remaining 20, got status=%s rem=%s", afterPartial.Status, afterPartial.RemainingQty.String())
+	}
+
+	// 此时仓位昨日开仓、今日仍未全平，但今日已发生 -20U 真实平仓亏损（且不应混入昨日的 2U 开仓费）
+	todayPnL, err := st.CalcTodayRealizedPnL()
+	if err != nil {
+		t.Fatalf("CalcTodayRealizedPnL failed: %v", err)
+	}
+	if !todayPnL.Equal(decimal.NewFromInt(-20)) {
+		t.Fatalf("expected today cross-day partial PnL -20 (excluding yesterday's 2U fee), got %s", todayPnL.String())
+	}
+
+	// 再记录今日平仓手续费 0.5U
+	_, _ = st.InsertOrderFillSync(domain.OrderFill{
+		ID:              "fill_today_fee",
+		PositionID:      pos.ID,
+		ClientOrderID:   "cls_part_1",
+		BinanceTradeID:  "close_fee_1",
+		Price:           decimal.NewFromInt(8),
+		Qty:             decimal.NewFromInt(10),
+		RealizedPnL:     decimal.Zero,
+		Commission:      decimal.NewFromFloat(0.5),
+		CommissionAsset: "USDT",
+		IsExit:          true,
+		FilledAtMs:      todayMs,
+	})
+
+	// 2. 剩余 20 个全部按 9U 成交（亏损 -20U），此时应正式归零并标为 CLOSED
+	closed2, afterFull := eng.applyCloseOrderExecution(pos.ID, "cls_full_2", exchange.OrderResponse{
+		OrderID:     "1002",
+		Status:      "FILLED",
+		ExecutedQty: decimal.NewFromInt(20),
+		AvgPrice:    decimal.NewFromInt(9),
+	}, decimal.NewFromInt(9))
+	if !closed2 || afterFull.Status != "CLOSED" || !afterFull.RemainingQty.IsZero() {
+		t.Fatalf("expected full close to mark CLOSED with 0 remaining, got closed=%v status=%s rem=%s",
+			closed2, afterFull.Status, afterFull.RemainingQty.String())
+	}
+
+	todayPnL2, err := st.CalcTodayRealizedPnL()
+	if err != nil {
+		t.Fatalf("CalcTodayRealizedPnL after full close failed: %v", err)
+	}
+	// 今日合计：-20 - 20 - 0.5(今日手续费) = -40.5 U
+	if !todayPnL2.Equal(decimal.NewFromFloat(-40.5)) {
+		t.Fatalf("expected today total net PnL -40.5, got %s", todayPnL2.String())
+	}
+}

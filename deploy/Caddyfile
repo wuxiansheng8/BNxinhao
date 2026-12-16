@@ -1,0 +1,7 @@
+# 可选 HTTPS 反向代理模板：当你将域名解析到本服务器后启用
+# 使用方式：把下方 example.com 改成你的域名并挂载进 Caddy 容器即可自动签发 HTTPS 证书
+
+example.com {
+    encode gzip zstd
+    reverse_proxy 127.0.0.1:8080
+}
