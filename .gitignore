@@ -13,8 +13,8 @@ frontend/dist/
 frontend/node_modules/
 backend/webembed/dist/*
 !backend/webembed/dist/.gitkeep
-sniper
-sniper.exe
+/sniper
+/sniper.exe
 
 # IDE 与系统文件
 .DS_Store
