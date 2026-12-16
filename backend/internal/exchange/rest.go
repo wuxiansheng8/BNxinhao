@@ -64,7 +64,7 @@ func (b *BinanceREST) doPublic(ctx context.Context, base, path string) ([]byte, 
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
 	}
@@ -258,9 +258,9 @@ func isAllowedCryptoUSDTPerp(quoteAsset, marginAsset, contractType, status, unde
 	return true
 }
 
-// FetchUSDTSpotRules 严格按 DEC-04 过滤 USDT 现货交易对。
+// FetchUSDTSpotRules 严格按 DEC-04 过滤 USDT 现货交易对（附带 symbolStatus=TRADING 缩小响应体积并提速）。
 func (b *BinanceREST) FetchUSDTSpotRules(ctx context.Context) ([]domain.SymbolRule, error) {
-	body, err := b.doPublic(ctx, binanceSpotBase, "/api/v3/exchangeInfo?permissions=SPOT")
+	body, err := b.doPublic(ctx, binanceSpotBase, "/api/v3/exchangeInfo?permissions=SPOT&symbolStatus=TRADING")
 	if err != nil {
 		return nil, err
 	}
