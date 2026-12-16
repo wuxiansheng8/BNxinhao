@@ -56,7 +56,7 @@
       append-to-body
       destroy-on-close
     >
-      <el-form label-width="135px" label-position="left">
+      <el-form label-width="155px" label-position="left">
         <el-form-item label="策略名称">
           <el-input v-model="editing.name" placeholder="例如：策略3 Upbit 仅 KRW 上新" />
         </el-form-item>
@@ -159,15 +159,56 @@
             <el-form-item label="降级现货金额(U)" v-if="editing.execution.fallback_to_spot && editing.execution.direction !== 'SHORT'">
               <el-input v-model="editing.execution.spot_amount_usdt" type="number" />
             </el-form-item>
+            <el-form-item label="开仓单类型">
+              <el-radio-group v-model="editing.execution.order_type">
+                <el-radio-button value="IOC">保护限价 (IOC)</el-radio-button>
+                <el-radio-button value="MARKET">市价单 (MARKET)</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
             <el-form-item label="最大允许滑点(%)">
-              <el-input v-model="editing.execution.max_slippage_pct" type="number" />
+              <el-input
+                v-model="editing.execution.max_slippage_pct"
+                type="number"
+                :disabled="editing.execution.order_type === 'MARKET'"
+              />
+              <div
+                v-if="editing.execution.order_type === 'MARKET'"
+                class="text-muted"
+                style="font-size: 12px; margin-top: 4px"
+              >
+                市价单不限滑点，优先按币安盘口深度吃满成交（不会触发 -4016 限价上限拒单）
+              </div>
             </el-form-item>
-            <el-form-item label="防追涨跌窗口(秒)">
-              <el-input-number v-model="editing.execution.chase_window_sec" :min="0" :max="90" />
-            </el-form-item>
-            <el-form-item label="最大允许波动(%)">
-              <el-input v-model="editing.execution.max_chase_pct" type="number" />
-            </el-form-item>
+
+            <!-- 防追涨跌拦截内嵌组合卡片 -->
+            <div class="chase-guard-group">
+              <div class="chase-guard-header">
+                <span class="chase-guard-icon">🛡</span>
+                <span>防追涨跌拦截（组合条件）</span>
+              </div>
+              <div class="chase-guard-grid">
+                <div class="chase-guard-field">
+                  <span class="chase-guard-label">回看窗口 (秒)</span>
+                  <el-input-number
+                    v-model="editing.execution.chase_window_sec"
+                    :min="0"
+                    :max="90"
+                    style="width: 148px"
+                  />
+                </div>
+                <div class="chase-guard-field">
+                  <span class="chase-guard-label">最大允许波动 (%)</span>
+                  <el-input
+                    v-model="editing.execution.max_chase_pct"
+                    type="number"
+                    style="flex: 1"
+                  />
+                </div>
+              </div>
+              <div class="chase-guard-preview">
+                {{ chaseGuardPreview }}
+              </div>
+            </div>
           </el-tab-pane>
 
           <!-- Tab 3: 分批止盈与退出 (方案一：价格变动比例) -->
@@ -272,6 +313,7 @@ function emptyStrategy() {
       margin_type: 'CROSSED',
       fallback_to_spot: true,
       spot_amount_usdt: '100',
+      order_type: 'IOC',
       max_slippage_pct: '2.0',
       chase_window_sec: 10,
       max_chase_pct: '10.0'
@@ -299,6 +341,15 @@ const estimatedNotional = computed(() => {
   return (m * l).toFixed(2)
 })
 
+const chaseGuardPreview = computed(() => {
+  const win = Number(editing.value.execution.chase_window_sec || 0)
+  const pct = Number(editing.value.execution.max_chase_pct || 0)
+  if (win <= 0 || pct <= 0) {
+    return '规则预览：已关闭防追涨跌拦截（回看窗口或最大波动为 0）'
+  }
+  return `规则预览：开仓前若过去 ${win} 秒内涨跌幅超过 ${editing.value.execution.max_chase_pct}%，自动放弃开仓`
+})
+
 const tierSum = computed(() => {
   return editing.value.take_profit_tiers.reduce((acc: number, t: any) => acc + Number(t.close_pct || 0), 0)
 })
@@ -323,6 +374,9 @@ function openCreate() {
 
 function openEdit(row: any) {
   editing.value = JSON.parse(JSON.stringify(row))
+  if (!editing.value.execution.order_type) {
+    editing.value.execution.order_type = 'IOC'
+  }
   whitelistText.value = (row.risk?.whitelist_assets || []).join(',')
   blacklistText.value = (row.risk?.blacklist_assets || []).join(',')
   activeTab.value = 'trigger'

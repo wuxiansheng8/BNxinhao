@@ -300,3 +300,53 @@ func TestPartialCloseKeepsOpenAndCrossDayPnLByFillTime(t *testing.T) {
 		t.Fatalf("expected today total net PnL -40.5, got %s", todayPnL2.String())
 	}
 }
+
+func TestCalcOrderParams_IOCAndMarket(t *testing.T) {
+	eng := &Engine{}
+	rule := domain.SymbolRule{
+		Symbol:      "ABCUSDT",
+		TickSize:    decimal.NewFromFloat(0.01),
+		StepSize:    decimal.NewFromFloat(1),
+		MinQty:      decimal.NewFromFloat(1),
+		MinNotional: decimal.NewFromFloat(5),
+		MaxLeverage: 20,
+	}
+	bt := domain.BookTicker{
+		Symbol:   "ABCUSDT",
+		BidPrice: decimal.NewFromFloat(1.00),
+		AskPrice: decimal.NewFromFloat(1.00),
+	}
+
+	// 1. 缺省空值与 IOC：按 5% 滑点抬高限价至 1.05
+	stIOC := domain.Strategy{
+		Execution: domain.ExecutionConfig{
+			MarginUSDT:     decimal.NewFromInt(50),
+			Leverage:       5,
+			MaxSlippagePct: decimal.NewFromFloat(5),
+		},
+	}
+	if got := normalizeEntryOrderType(stIOC.Execution.OrderType); got != "IOC" {
+		t.Fatalf("expected default order type IOC, got %s", got)
+	}
+	pxIOC, qtyIOC, marginIOC, levIOC, err := eng.calcOrderParams(stIOC, decimal.Zero, 0, rule, "FUTURES", "LONG", bt)
+	if err != nil {
+		t.Fatalf("IOC calcOrderParams failed: %v", err)
+	}
+	if !pxIOC.Equal(decimal.NewFromFloat(1.05)) || !qtyIOC.Equal(decimal.NewFromInt(238)) || !marginIOC.Equal(decimal.NewFromInt(50)) || levIOC != 5 {
+		t.Fatalf("unexpected IOC params: px=%s qty=%s margin=%s lev=%d", pxIOC, qtyIOC, marginIOC, levIOC)
+	}
+
+	// 2. MARKET：直接按参考盘口价 1.00 估算数量 250，不加滑点
+	stMkt := stIOC
+	stMkt.Execution.OrderType = "MARKET"
+	if got := normalizeEntryOrderType(stMkt.Execution.OrderType); got != "MARKET" {
+		t.Fatalf("expected MARKET, got %s", got)
+	}
+	pxMkt, qtyMkt, _, _, err := eng.calcOrderParams(stMkt, decimal.Zero, 0, rule, "FUTURES", "LONG", bt)
+	if err != nil {
+		t.Fatalf("MARKET calcOrderParams failed: %v", err)
+	}
+	if !pxMkt.Equal(decimal.NewFromFloat(1.00)) || !qtyMkt.Equal(decimal.NewFromInt(250)) {
+		t.Fatalf("unexpected MARKET params: px=%s qty=%s", pxMkt, qtyMkt)
+	}
+}

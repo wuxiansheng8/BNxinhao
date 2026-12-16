@@ -928,6 +928,13 @@ func (e *Engine) checkGlobalDailyLossRisk(risk domain.GlobalRiskSettings) string
 	return ""
 }
 
+func normalizeEntryOrderType(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "MARKET") {
+		return "MARKET"
+	}
+	return "IOC"
+}
+
 func (e *Engine) calcOrderParams(
 	st domain.Strategy,
 	customMarginUSDT decimal.Decimal,
@@ -936,17 +943,29 @@ func (e *Engine) calcOrderParams(
 	marketType, side string,
 	bt domain.BookTicker,
 ) (limitPrice, qty, marginUsed decimal.Decimal, lev int, err error) {
-	slipRatio := st.Execution.MaxSlippagePct.Div(decimal.NewFromInt(100))
-	if !slipRatio.IsPositive() {
-		slipRatio = decimal.NewFromFloat(0.02)
-	}
-	if side == "LONG" {
-		limitPrice = market.CeilStep(bt.AskPrice.Mul(decimal.NewFromInt(1).Add(slipRatio)), rule.TickSize)
+	orderType := normalizeEntryOrderType(st.Execution.OrderType)
+	if orderType == "MARKET" {
+		if side == "LONG" {
+			limitPrice = bt.AskPrice
+		} else {
+			limitPrice = bt.BidPrice
+		}
+		if !limitPrice.IsPositive() {
+			return decimal.Zero, decimal.Zero, decimal.Zero, 1, fmt.Errorf("市价参考盘口价无效")
+		}
 	} else {
-		limitPrice = market.FloorStep(bt.BidPrice.Mul(decimal.NewFromInt(1).Sub(slipRatio)), rule.TickSize)
-	}
-	if !limitPrice.IsPositive() {
-		return decimal.Zero, decimal.Zero, decimal.Zero, 1, fmt.Errorf("限价计算结果无效")
+		slipRatio := st.Execution.MaxSlippagePct.Div(decimal.NewFromInt(100))
+		if !slipRatio.IsPositive() {
+			slipRatio = decimal.NewFromFloat(0.02)
+		}
+		if side == "LONG" {
+			limitPrice = market.CeilStep(bt.AskPrice.Mul(decimal.NewFromInt(1).Add(slipRatio)), rule.TickSize)
+		} else {
+			limitPrice = market.FloorStep(bt.BidPrice.Mul(decimal.NewFromInt(1).Sub(slipRatio)), rule.TickSize)
+		}
+		if !limitPrice.IsPositive() {
+			return decimal.Zero, decimal.Zero, decimal.Zero, 1, fmt.Errorf("限价计算结果无效")
+		}
 	}
 
 	var notional decimal.Decimal
@@ -1075,15 +1094,20 @@ func (e *Engine) executeAccountEntry(
 	if intent.Side == "SHORT" {
 		orderSide = "SELL"
 	}
+	entryOrderType := normalizeEntryOrderType(st.Execution.OrderType)
 	params := map[string]any{
 		"symbol":           rule.Symbol,
 		"side":             orderSide,
-		"type":             "LIMIT",
-		"timeInForce":      "IOC",
 		"quantity":         qty.String(),
-		"price":            limitPrice.String(),
 		"newClientOrderId": intent.ClientOrderID,
 		"newOrderRespType": "RESULT",
+	}
+	if entryOrderType == "MARKET" {
+		params["type"] = "MARKET"
+	} else {
+		params["type"] = "LIMIT"
+		params["timeInForce"] = "IOC"
+		params["price"] = limitPrice.String()
 	}
 	if intent.MarketType == "FUTURES" {
 		if tr.dualSidePosition.Load() {
@@ -1104,9 +1128,15 @@ func (e *Engine) executeAccountEntry(
 	trace.OrderPrepSendUs = t6Mono.Sub(t5Mono).Microseconds()
 	trace.InternalTotalMs = float64(t6Mono.Sub(t1Mono).Microseconds()) / 1000.0
 
-	e.log.Info("下单", traceID, "[账户:%s] [%s] 发送 %s %s IOC 限价单：方向=%s 保证金=%sU 杠杆=%dx 限价=%s 数量=%s (内部总耗时 %.2fms)",
-		accCfg.Name, st.Name, intent.MarketType, rule.Symbol, intent.Side, intent.PlannedMarginUSDT.String(), intent.Leverage,
-		limitPrice.String(), qty.String(), trace.InternalTotalMs)
+	if entryOrderType == "MARKET" {
+		e.log.Info("下单", traceID, "[账户:%s] [%s] 发送 %s %s 市价单(MARKET)：方向=%s 保证金=%sU 杠杆=%dx 参考价=%s 数量=%s (内部总耗时 %.2fms)",
+			accCfg.Name, st.Name, intent.MarketType, rule.Symbol, intent.Side, intent.PlannedMarginUSDT.String(), intent.Leverage,
+			limitPrice.String(), qty.String(), trace.InternalTotalMs)
+	} else {
+		e.log.Info("下单", traceID, "[账户:%s] [%s] 发送 %s %s IOC 限价单：方向=%s 保证金=%sU 杠杆=%dx 限价=%s 数量=%s (内部总耗时 %.2fms)",
+			accCfg.Name, st.Name, intent.MarketType, rule.Symbol, intent.Side, intent.PlannedMarginUSDT.String(), intent.Leverage,
+			limitPrice.String(), qty.String(), trace.InternalTotalMs)
+	}
 
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	resp, err := tr.wsTrade.PlaceOrder(callCtx, intent.MarketType, params)

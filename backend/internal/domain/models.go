@@ -104,6 +104,7 @@ type ExecutionConfig struct {
 	MarginType       string          `json:"margin_type"`        // CROSSED(全仓), ISOLATED(逐仓)
 	FallbackToSpot   bool            `json:"fallback_to_spot"`   // 无合约时是否降级现货（做空强制禁止）
 	SpotAmountUSDT   decimal.Decimal `json:"spot_amount_usdt"`   // 降级现货金额（<=0 时默认等于 MarginUSDT）
+	OrderType        string          `json:"order_type"`         // IOC(保护限价,默认), MARKET(纯市价单)
 	MaxSlippagePct   decimal.Decimal `json:"max_slippage_pct"`   // IOC 限价最大滑点 %
 	ChaseWindowSec   int             `json:"chase_window_sec"`   // 防追涨/追跌对比窗口（秒）
 	MaxChasePct      decimal.Decimal `json:"max_chase_pct"`      // 最大允许追涨/追跌幅度 %
