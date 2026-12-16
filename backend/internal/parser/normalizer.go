@@ -19,6 +19,7 @@ var (
 	reWillListEn   = regexp.MustCompile(`(?i)(?:will\s+list|new\s+cryptocurrency\s+listing|market\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
 	reWillDelistEn = regexp.MustCompile(`(?i)(?:will\s+delist|notice\s+of\s+delisting|removal\s+of\s+trading\s+pairs|will\s+remove|termination\s+of\s+trading\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
 	reUpperToken   = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,14})\b`)
+	reClauseSplit  = regexp.MustCompile(`[;；。.\r\n]+`)
 )
 
 var stopWords = map[string]bool{
@@ -272,17 +273,134 @@ func extractPerAssetMarkets(title, body string, hints []string, evType domain.Ev
 		}
 	}
 
-	// 2. 提取单/多币种并关联整篇市场（确保仅在非多币种混合市场时使用整篇市场）
+	// 2. 提取单/多币种
 	assets := extractAssets(title, body, hints, evType, targetType)
 	if len(assets) == 0 {
 		return nil
 	}
+
+	// 2.1 标题优先原则：若标题已明确写明计价市场，直接只采信标题市场，避免正文“单次提现限额 KRW 100 million”等噪声污染
+	if titleMarkets := extractGlobalMarkets(title); len(titleMarkets) > 0 {
+		res := make([]assetMarket, 0, len(assets))
+		for _, a := range assets {
+			res = append(res, assetMarket{Asset: a, Markets: titleMarkets})
+		}
+		return res
+	}
+
+	// 2.2 分句「币种组 — 市场组」精准配对：专治多币种汇总上新（如 EQN #22745: BNB 上线 KRW/BTC/USDT；BANK/ZEST 上线 BTC/USDT）
+	if evType == domain.EventListing && strings.TrimSpace(body) != "" {
+		if grouped := extractClauseAssetMarkets(body, assets); len(grouped) > 0 {
+			res := make([]assetMarket, 0, len(assets))
+			for _, a := range assets {
+				res = append(res, assetMarket{Asset: a, Markets: grouped[a]})
+			}
+			return res
+		}
+	}
+
+	// 2.3 原兜底逻辑：关联整篇市场
 	markets := extractGlobalMarkets(combined)
 	res := make([]assetMarket, 0, len(assets))
 	for _, a := range assets {
 		res = append(res, assetMarket{Asset: a, Markets: markets})
 	}
 	return res
+}
+
+// extractClauseAssetMarkets 按分句拆解正文，仅从包含明确上币市场语义的子句中提取“币种组 -> 市场组”映射，
+// 自动过滤充提时间、禁买规则、1亿韩元(KRW 100 million)提现限额等无关条款。
+func extractClauseAssetMarkets(body string, targetAssets []string) map[string][]string {
+	targetSet := make(map[string]bool, len(targetAssets))
+	for _, a := range targetAssets {
+		targetSet[strings.ToUpper(a)] = true
+	}
+
+	rawClauses := reClauseSplit.Split(body, -1)
+	clauses := make([]string, 0, len(rawClauses))
+	for _, c := range rawClauses {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		// 若中文单句内用中文逗号连接了多个“上线”子句（如 "BNB 上线 KRW、BTC、USDT 市场，BANK、ZEST 于...上线 BTC、USDT 市场"），进一步拆分
+		if strings.Count(c, "上线") >= 2 || strings.Count(c, "新增") >= 2 {
+			for _, sub := range strings.Split(c, "，") {
+				if s := strings.TrimSpace(sub); s != "" {
+					clauses = append(clauses, s)
+				}
+			}
+			continue
+		}
+		clauses = append(clauses, c)
+	}
+
+	listingVerbs := []string{"listed on", "will list", "market support", "trading support", "上线", "新增", "마켓", "거래지원"}
+	noiseKw := []string{"withdrawal", "withdraw", "deposit", "提现", "充提", "充值", "입출금", "prohibited", "禁止买入"}
+
+	assetMkts := make(map[string]map[string]bool)
+	for _, cl := range clauses {
+		clLower := strings.ToLower(cl)
+		hasNoise := false
+		for _, nk := range noiseKw {
+			if strings.Contains(clLower, nk) {
+				hasNoise = true
+				break
+			}
+		}
+		if hasNoise {
+			continue
+		}
+		hasVerb := false
+		for _, lv := range listingVerbs {
+			if strings.Contains(clLower, lv) {
+				hasVerb = true
+				break
+			}
+		}
+		if !hasVerb {
+			continue
+		}
+		mkts := extractGlobalMarkets(cl)
+		if len(mkts) == 0 {
+			continue
+		}
+		// 提取本子句中出现的目标币种
+		clAssets := make([]string, 0)
+		seenInClause := make(map[string]bool)
+		for _, m := range reUpperToken.FindAllStringSubmatch(cl, -1) {
+			tok := strings.ToUpper(m[1])
+			if targetSet[tok] && !seenInClause[tok] {
+				seenInClause[tok] = true
+				clAssets = append(clAssets, tok)
+			}
+		}
+		if len(clAssets) == 0 {
+			continue
+		}
+		for _, a := range clAssets {
+			if _, ok := assetMkts[a]; !ok {
+				assetMkts[a] = make(map[string]bool)
+			}
+			for _, mk := range mkts {
+				assetMkts[a][mk] = true
+			}
+		}
+	}
+
+	if len(assetMkts) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(assetMkts))
+	for a, mset := range assetMkts {
+		list := make([]string, 0, len(mset))
+		for mk := range mset {
+			list = append(list, mk)
+		}
+		sort.Strings(list)
+		out[a] = list
+	}
+	return out
 }
 
 func hasLetter(s string) bool {

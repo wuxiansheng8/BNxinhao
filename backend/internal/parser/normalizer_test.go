@@ -246,4 +246,52 @@ func TestNormalize_RealHistoricalNoticesRegression(t *testing.T) {
 	if len(evTradFi) > 0 && evTradFi[0].EventType == domain.EventListing {
 		t.Fatalf("TradFi 传统金融合约不应触发加密 LISTING: %+v", evTradFi)
 	}
+
+	// 10. EQN #22745 真实案例：多币种不同市场分组配对（BNB=KRW/BTC/USDT, BANK/ZEST=BTC/USDT，绝不被 KRW 100 million 污染）
+	ev22745 := Normalize(domain.RawMessage{
+		Source: "eqn_rest",
+		Title:  "BNB、Lorenzo Protocol(BANK)、Zest Protocol(ZEST) 新增交易支持公告",
+		Body: "UPBIT LISTING\n" +
+			"12-15 13:00 (KST) BNB listed on KRW, BTC, USDT markets; BANK, ZEST listed on BTC, USDT markets at 12-15 13:30 (KST); all three based on the BNB Smart Chain network.\n" +
+			"BNB deposits and withdrawals open within 1 hour 30 minutes after the announcement is published.\n" +
+			"The single withdrawal limit is set to the equivalent of KRW 100 million from the next business day.",
+		CoinsHint:   []string{"BANK", "ZEST"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(ev22745) != 3 {
+		t.Fatalf("EQN #22745 期望拆出 3 个币种，实际: %+v", ev22745)
+	}
+	gotMkts := map[string][]string{}
+	for _, ev := range ev22745 {
+		gotMkts[ev.Asset] = ev.QuoteMarkets
+	}
+	if len(gotMkts["BNB"]) != 3 || gotMkts["BNB"][0] != "BTC" || gotMkts["BNB"][1] != "KRW" || gotMkts["BNB"][2] != "USDT" {
+		t.Fatalf("BNB 期望 [BTC KRW USDT]，实际: %v", gotMkts["BNB"])
+	}
+	for _, nonKRW := range []string{"BANK", "ZEST"} {
+		if len(gotMkts[nonKRW]) != 2 || gotMkts[nonKRW][0] != "BTC" || gotMkts[nonKRW][1] != "USDT" {
+			t.Fatalf("%s 期望 [BTC USDT]（绝不能混入 KRW），实际: %v", nonKRW, gotMkts[nonKRW])
+		}
+	}
+
+	// 11. 标题优先原则：标题写明 BTC/USDT 时，正文含 "KRW 100 million" 提现限额绝不可污染市场
+	evTitleFirst := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		Title:       "VERONA、JOE 新币上线交易公告（BTC、USDT 市场）",
+		Body:        "Upbit\nThe single withdrawal limit is set to the equivalent of KRW 100 million.",
+		CoinsHint:   []string{"JOE", "VERONA"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evTitleFirst) != 2 {
+		t.Fatalf("期望 2 个币种，实际: %+v", evTitleFirst)
+	}
+	for _, ev := range evTitleFirst {
+		if len(ev.QuoteMarkets) != 2 || ev.QuoteMarkets[0] != "BTC" || ev.QuoteMarkets[1] != "USDT" {
+			t.Fatalf("标题优先原则失效，正文 KRW 100 million 污染了 %s 的市场: %v", ev.Asset, ev.QuoteMarkets)
+		}
+	}
 }
