@@ -96,3 +96,154 @@ func TestNormalize_RejectPromoAirdropAndNumbers(t *testing.T) {
 		t.Fatalf("多币种无括号带日期下架提取错误: %+v", evsDel)
 	}
 }
+
+func TestNormalize_RealHistoricalNoticesRegression(t *testing.T) {
+	now := time.Now().UTC()
+
+	// 1. Upbit EQN 纯中文上新（KRW + USDT）-> 必须命中 LISTING + IOTX + [KRW, USDT]
+	ev1 := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		Title:       "IOTX KRW、USDT 市场新增数字资产",
+		Body:        "Upbit",
+		CoinsHint:   []string{"IOTX"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(ev1) != 1 || ev1[0].Venue != "UPBIT" || ev1[0].EventType != domain.EventListing ||
+		ev1[0].Asset != "IOTX" || len(ev1[0].QuoteMarkets) != 2 || ev1[0].QuoteMarkets[0] != "KRW" || ev1[0].QuoteMarkets[1] != "USDT" {
+		t.Fatalf("Upbit 中文 KRW+USDT 上新解析错误: %+v", ev1)
+	}
+
+	// 2. Upbit EQN 中文混合多币种（既有裸币种 BNB 又有括号 BANK/ZEST）
+	ev2 := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		Title:       "BNB、Lorenzo Protocol(BANK)、Zest Protocol(ZEST) 新增交易支持公告",
+		Body:        "Upbit",
+		CoinsHint:   []string{"BANK", "ZEST"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(ev2) != 3 || ev2[0].EventType != domain.EventListing {
+		t.Fatalf("Upbit 中文多币种上新应拆出 3 个币种 (BANK/ZEST/BNB)，实际: %+v", ev2)
+	}
+
+	// 3. Upbit 中文仅 BTC+USDT（无 KRW）
+	ev3 := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		Title:       "VERONA、JOE 新币上线交易公告（BTC、USDT 市场）",
+		Body:        "Upbit",
+		CoinsHint:   []string{"JOE", "VERONA"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(ev3) != 2 || ev3[0].EventType != domain.EventListing || len(ev3[0].QuoteMarkets) != 2 ||
+		ev3[0].QuoteMarkets[0] != "BTC" || ev3[0].QuoteMarkets[1] != "USDT" {
+		t.Fatalf("Upbit 中文 BTC+USDT 上新解析错误: %+v", ev3)
+	}
+
+	// 4. Bithumb EQN 中文韩元市场上新（含 EQN coins 漏提的 MEME）
+	ev4 := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		Title:       "[新增市场] 新增 MEME、QNT 韩元市场",
+		Body:        "Bithumb",
+		CoinsHint:   []string{"QNT"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(ev4) != 2 || ev4[0].Venue != "BITHUMB" || ev4[0].EventType != domain.EventListing ||
+		len(ev4[0].QuoteMarkets) != 1 || ev4[0].QuoteMarkets[0] != "KRW" {
+		t.Fatalf("Bithumb 中文韩元上新解析错误: %+v", ev4)
+	}
+
+	// 5. 币安仅杠杆/借币下架 -> 必须过滤（选 B）
+	for _, marginTitle := range []string{
+		"Binance Margin Will Delist PNUT on 2026-12-16",
+		"Binance Margin And Loans Will Delist ADX, DCR, MBL and SC on 2026-12-18",
+	} {
+		evM := Normalize(domain.RawMessage{
+			Source:      "eqn_rest",
+			VenueHint:   "BINANCE",
+			Title:       marginTitle,
+			CoinsHint:   []string{"PNUT"},
+			EventStatus: "FIRST_SEEN",
+			PublishedAt: now,
+			ReceivedAt:  now,
+		})
+		if len(evM) > 0 && evM[0].EventType == domain.EventDelisting {
+			t.Fatalf("币安杠杆/借币下架不应触发 DELISTING: %s -> %+v", marginTitle, evM)
+		}
+	}
+
+	// 6. 币安真正全面下架 -> 必须识别为 DELISTING + PNUT
+	evRealDelist := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		VenueHint:   "BINANCE",
+		Title:       "Binance Will Delist PNUT on 2026-12-16",
+		CoinsHint:   []string{"PNUT"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evRealDelist) != 1 || evRealDelist[0].EventType != domain.EventDelisting || evRealDelist[0].Asset != "PNUT" {
+		t.Fatalf("币安全面下架 PNUT 识别错误: %+v", evRealDelist)
+	}
+
+	// 7. 币安官方 WS 批量合约下架（标题无币种、正文列明 XXXUSDT 永续合约）
+	evMultiFut := Normalize(domain.RawMessage{
+		Source:      "binance_ws",
+		VenueHint:   "BINANCE",
+		Title:       "Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts",
+		Body:        "Binance Futures will close all positions and conduct an automatic settlement on the ALPACAUSDT and PLAYUSDT USDⓈ-M Perpetual Contracts.",
+		EventStatus: "CREATED",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evMultiFut) != 2 || evMultiFut[0].EventType != domain.EventDelisting || evMultiFut[0].MarketScope != "FUTURES" ||
+		evMultiFut[0].Asset != "ALPACA" || evMultiFut[1].Asset != "PLAY" {
+		t.Fatalf("币安批量合约下架正文提取错误: %+v", evMultiFut)
+	}
+
+	// 8. 韩所英文下架表达（trading support to end / termination of trading support）
+	evKrDel1 := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		Title:       "WAVES, MAPO trading support to end",
+		Body:        "Bithumb WAVES、MAPO 终止交易支持",
+		CoinsHint:   []string{"MAPO", "WAVES"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evKrDel1) != 2 || evKrDel1[0].EventType != domain.EventDelisting {
+		t.Fatalf("Bithumb 英文下架解析错误: %+v", evKrDel1)
+	}
+
+	evKrDel2 := Normalize(domain.RawMessage{
+		Source:      "eqn_rest",
+		Title:       "Notice of termination of trading support for WAVES (1/11 15:00)",
+		Body:        "Upbit",
+		CoinsHint:   []string{"WAVES"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evKrDel2) != 1 || evKrDel2[0].EventType != domain.EventDelisting || evKrDel2[0].Asset != "WAVES" {
+		t.Fatalf("Upbit 英文下架解析错误: %+v", evKrDel2)
+	}
+
+	// 9. TradFi 股票永续合约必须拦截，不触发 LISTING
+	evTradFi := Normalize(domain.RawMessage{
+		Source:      "binance_ws",
+		VenueHint:   "BINANCE",
+		Title:       "Binance Futures Will Launch Multiple TradFi USDⓈ-Margined Perpetual Contracts (2026-12-17)",
+		EventStatus: "CREATED",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evTradFi) > 0 && evTradFi[0].EventType == domain.EventListing {
+		t.Fatalf("TradFi 传统金融合约不应触发加密 LISTING: %+v", evTradFi)
+	}
+}
