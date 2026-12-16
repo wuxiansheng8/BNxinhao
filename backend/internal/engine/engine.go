@@ -121,6 +121,7 @@ type Engine struct {
 	entryByCID     map[string]string                     // key: entry clientOrderID -> positionID
 	exitByCID      map[string]string                     // key: exit clientOrderID -> positionID
 	closeByCID     map[string]string                     // key: close clientOrderID -> positionID
+	closeFilled    map[string]decimal.Decimal            // key: close clientOrderID -> 已扣减的累计成交量（防重试重复扣仓）
 	persistedHWM   map[string]decimal.Decimal            // key: positionID -> 最近一次落库的 HighWaterMarkPct
 	staleAlertAtMs atomic.Int64
 
@@ -152,6 +153,7 @@ func New(
 		entryByCID:     make(map[string]string),
 		exitByCID:      make(map[string]string),
 		closeByCID:     make(map[string]string),
+		closeFilled:    make(map[string]decimal.Decimal),
 		persistedHWM:   make(map[string]decimal.Decimal),
 	}
 }
@@ -1674,52 +1676,14 @@ func (e *Engine) handleUserStreamEvent(accountID string, ev exchange.UserStreamE
 		return
 	}
 
-	// 4. 分批止盈单成交回报：在锁内读取入场均价计算本次成交盈亏，同步幂等写入 order_fills 与更新持仓
-	e.posMu.Lock()
-	cur := e.openPos[posID]
-	if cur == nil {
-		e.posMu.Unlock()
-		return
-	}
-	entryPrice := cur.EntryPrice
-	side := cur.Side
-	e.posMu.Unlock()
-
-	pnlDelta := decimal.Zero
-	if ev.LastFilledQty.IsPositive() && ev.LastFilledPrice.IsPositive() && entryPrice.IsPositive() {
-		if side == "LONG" {
-			pnlDelta = ev.LastFilledPrice.Sub(entryPrice).Mul(ev.LastFilledQty)
-		} else {
-			pnlDelta = entryPrice.Sub(ev.LastFilledPrice).Mul(ev.LastFilledQty)
-		}
-	}
-
-	insertedFill := true
-	if ev.LastFilledQty.IsPositive() {
-		ins, err := e.store.InsertOrderFillSync(domain.OrderFill{
-			ID:              uuid.NewString(),
-			PositionID:      posID,
-			ClientOrderID:   ev.ClientOrderID,
-			BinanceTradeID:  ev.TradeID,
-			Price:           ev.LastFilledPrice,
-			Qty:             ev.LastFilledQty,
-			RealizedPnL:     pnlDelta,
-			Commission:      ev.Commission,
-			CommissionAsset: ev.CommissionAsset,
-			IsExit:          true,
-			FilledAtMs:      fillTs,
-		})
-		if err == nil {
-			insertedFill = ins
-		}
-	}
-
+	// 4. 分批止盈单成交回报：统一按累计成交量差额 (ev.ExecutedQty - eo.FilledQty) 扣减，与 REST 对账完全幂等不重复记账
 	var eoToSave *domain.ExitOrder
+	var fillToSave *domain.OrderFill
 	var tpTierFilled int
 	closedNow := false
 
 	e.posMu.Lock()
-	cur = e.openPos[posID]
+	cur := e.openPos[posID]
 	if cur == nil {
 		e.posMu.Unlock()
 		return
@@ -1729,16 +1693,30 @@ func (e *Engine) handleUserStreamEvent(accountID string, ev exchange.UserStreamE
 		if eo.ClientOrderID != ev.ClientOrderID {
 			continue
 		}
-		if ev.ExecutedQty.GreaterThan(eo.FilledQty) {
-			eo.FilledQty = ev.ExecutedQty
+		prevFilled := eo.FilledQty
+		newCum := ev.ExecutedQty
+		if !newCum.IsPositive() && ev.LastFilledQty.IsPositive() {
+			newCum = prevFilled.Add(ev.LastFilledQty)
 		}
-		eo.Status = ev.OrderStatus
-		eo.UpdatedAtMs = time.Now().UTC().UnixMilli()
-		eoCopy := *eo
-		eoToSave = &eoCopy
-
-		if ev.LastFilledQty.IsPositive() && insertedFill {
-			cur.RemainingQty = cur.RemainingQty.Sub(ev.LastFilledQty)
+		delta := newCum.Sub(prevFilled)
+		if delta.IsPositive() {
+			eo.FilledQty = newCum
+			fillPrice := ev.LastFilledPrice
+			if !fillPrice.IsPositive() {
+				fillPrice = ev.AvgPrice
+			}
+			if !fillPrice.IsPositive() {
+				fillPrice = eo.TargetPrice
+			}
+			pnlDelta := decimal.Zero
+			if fillPrice.IsPositive() && cur.EntryPrice.IsPositive() {
+				if cur.Side == "LONG" {
+					pnlDelta = fillPrice.Sub(cur.EntryPrice).Mul(delta)
+				} else {
+					pnlDelta = cur.EntryPrice.Sub(fillPrice).Mul(delta)
+				}
+			}
+			cur.RemainingQty = cur.RemainingQty.Sub(delta)
 			if cur.RemainingQty.IsNegative() {
 				cur.RemainingQty = decimal.Zero
 			}
@@ -1746,8 +1724,29 @@ func (e *Engine) handleUserStreamEvent(accountID string, ev exchange.UserStreamE
 			if strings.EqualFold(ev.CommissionAsset, "USDT") {
 				cur.FeeUSDT = cur.FeeUSDT.Add(ev.Commission)
 			}
+			tradeID := ev.TradeID
+			if tradeID == "" {
+				tradeID = "ws_tp_" + ev.ClientOrderID + "_" + newCum.String()
+			}
+			fillToSave = &domain.OrderFill{
+				ID:              uuid.NewString(),
+				PositionID:      posID,
+				ClientOrderID:   ev.ClientOrderID,
+				BinanceTradeID:  tradeID,
+				Price:           fillPrice,
+				Qty:             delta,
+				RealizedPnL:     pnlDelta,
+				Commission:      ev.Commission,
+				CommissionAsset: ev.CommissionAsset,
+				IsExit:          true,
+				FilledAtMs:      fillTs,
+			}
 		}
-		if ev.OrderStatus == "FILLED" {
+		eo.Status = ev.OrderStatus
+		eo.UpdatedAtMs = time.Now().UTC().UnixMilli()
+		eoCopy := *eo
+		eoToSave = &eoCopy
+		if ev.OrderStatus == "FILLED" && delta.IsPositive() {
 			tpTierFilled = eo.TierIndex
 		}
 		break
@@ -1763,6 +1762,9 @@ func (e *Engine) handleUserStreamEvent(accountID string, ev exchange.UserStreamE
 	posCopy := clonePosition(cur)
 	e.posMu.Unlock()
 
+	if fillToSave != nil {
+		_, _ = e.store.InsertOrderFillSync(*fillToSave)
+	}
 	if eoToSave != nil {
 		_ = e.store.UpsertExitOrderSync(eoToSave)
 	}
@@ -2123,7 +2125,18 @@ func (e *Engine) applyCloseOrderExecution(posID, cid string, resp exchange.Order
 		return true, domain.Position{}
 	}
 
-	if resp.ExecutedQty.IsPositive() {
+	if e.closeFilled == nil {
+		e.closeFilled = make(map[string]decimal.Decimal)
+	}
+	prevCloseFilled := decimal.Zero
+	if cid != "" {
+		prevCloseFilled = e.closeFilled[cid]
+	}
+	closeDelta := resp.ExecutedQty.Sub(prevCloseFilled)
+	if closeDelta.IsPositive() {
+		if cid != "" {
+			e.closeFilled[cid] = resp.ExecutedQty
+		}
 		exitPrice := resp.AvgPrice
 		if !exitPrice.IsPositive() {
 			exitPrice = live.MarkPrice
@@ -2134,13 +2147,13 @@ func (e *Engine) applyCloseOrderExecution(posID, cid string, resp exchange.Order
 		pnl := decimal.Zero
 		if exitPrice.IsPositive() && live.EntryPrice.IsPositive() {
 			if live.Side == "LONG" {
-				pnl = exitPrice.Sub(live.EntryPrice).Mul(resp.ExecutedQty)
+				pnl = exitPrice.Sub(live.EntryPrice).Mul(closeDelta)
 			} else {
-				pnl = live.EntryPrice.Sub(exitPrice).Mul(resp.ExecutedQty)
+				pnl = live.EntryPrice.Sub(exitPrice).Mul(closeDelta)
 			}
 		}
 		live.RealizedPnL = live.RealizedPnL.Add(pnl)
-		live.RemainingQty = live.RemainingQty.Sub(resp.ExecutedQty)
+		live.RemainingQty = live.RemainingQty.Sub(closeDelta)
 		if live.RemainingQty.IsNegative() {
 			live.RemainingQty = decimal.Zero
 		}
@@ -2148,9 +2161,9 @@ func (e *Engine) applyCloseOrderExecution(posID, cid string, resp exchange.Order
 			ID:              uuid.NewString(),
 			PositionID:      live.ID,
 			ClientOrderID:   cid,
-			BinanceTradeID:  "close_agg_" + cid,
+			BinanceTradeID:  "close_agg_" + cid + "_" + resp.ExecutedQty.String(),
 			Price:           exitPrice,
-			Qty:             resp.ExecutedQty,
+			Qty:             closeDelta,
 			RealizedPnL:     pnl,
 			Commission:      decimal.Zero,
 			CommissionAsset: "USDT",

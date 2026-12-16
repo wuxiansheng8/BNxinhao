@@ -350,3 +350,100 @@ func TestCalcOrderParams_IOCAndMarket(t *testing.T) {
 		t.Fatalf("unexpected MARKET params: px=%s qty=%s", pxMkt, qtyMkt)
 	}
 }
+
+func TestExitFillAndCloseOrder_NoDoubleCounting(t *testing.T) {
+	eng, st := newTestEngine(t)
+
+	nowMs := time.Now().UTC().UnixMilli()
+	pos := domain.Position{
+		ID:           "pos_nodup_1",
+		AccountID:    "acc_1",
+		AccountName:  "主账户",
+		Symbol:       "ABCUSDT",
+		MarketType:   "FUTURES",
+		Side:         "LONG",
+		EntryPrice:   decimal.NewFromInt(10),
+		EntryQty:     decimal.NewFromInt(30),
+		RemainingQty: decimal.NewFromInt(30),
+		Status:       "OPEN",
+		OpenedAtMs:   nowMs,
+		ExitOrders: []domain.ExitOrder{
+			{
+				ID:            "eo_1",
+				PositionID:    "pos_nodup_1",
+				TierIndex:     1,
+				TargetPrice:   decimal.NewFromInt(12),
+				OrderQty:      decimal.NewFromInt(10),
+				FilledQty:     decimal.Zero,
+				ClientOrderID: "tp1_nodup",
+				OrderType:     "TP_LIMIT",
+				Status:        "NEW",
+			},
+		},
+	}
+	if err := st.UpsertPositionSync(&pos); err != nil {
+		t.Fatalf("UpsertPositionSync failed: %v", err)
+	}
+	eng.openPos[pos.ID] = &pos
+	eng.exitByCID["tp1_nodup"] = pos.ID
+
+	// 1. 先走 REST 对账同步 10 个止盈成交（价格 12，盈利 +20U，剩余 20）
+	eng.syncExitOrderFillDelta(pos.ID, 0, exchange.OrderResponse{
+		OrderID:     "2001",
+		Status:      "FILLED",
+		ExecutedQty: decimal.NewFromInt(10),
+		AvgPrice:    decimal.NewFromInt(12),
+	})
+	// 2. 再收到迟到的 UserStream 同一笔 10 个止盈成交 -> 绝不能再扣一次，剩余量仍须为 20、盈利仍为 +20U
+	eng.handleUserStreamEvent("acc_1", exchange.UserStreamEvent{
+		MarketType:      "FUTURES",
+		Symbol:          "ABCUSDT",
+		ClientOrderID:   "tp1_nodup",
+		TradeID:         "999001",
+		OrderStatus:     "FILLED",
+		ExecutedQty:     decimal.NewFromInt(10),
+		LastFilledQty:   decimal.NewFromInt(10),
+		LastFilledPrice: decimal.NewFromInt(12),
+		EventTimeMs:     nowMs + 100,
+	})
+	eng.posMu.RLock()
+	gotRem := eng.openPos[pos.ID].RemainingQty
+	gotPnL := eng.openPos[pos.ID].RealizedPnL
+	eng.posMu.RUnlock()
+	if !gotRem.Equal(decimal.NewFromInt(20)) || !gotPnL.Equal(decimal.NewFromInt(20)) {
+		t.Fatalf("TP double-counted! expected rem=20 pnl=20, got rem=%s pnl=%s", gotRem, gotPnL)
+	}
+
+	// 3. 部分成交的平仓单 cls_part 累计成交 10（按 11U 平，盈利 +10U -> 剩余 10，累计盈利 +30U）
+	closed1, snap1 := eng.applyCloseOrderExecution(pos.ID, "cls_part", exchange.OrderResponse{
+		OrderID:     "3001",
+		Status:      "PARTIALLY_FILLED",
+		ExecutedQty: decimal.NewFromInt(10),
+		AvgPrice:    decimal.NewFromInt(11),
+	}, decimal.NewFromInt(11))
+	if closed1 || !snap1.RemainingQty.Equal(decimal.NewFromInt(10)) || !snap1.RealizedPnL.Equal(decimal.NewFromInt(30)) {
+		t.Fatalf("unexpected first partial close: closed=%v rem=%s pnl=%s", closed1, snap1.RemainingQty, snap1.RealizedPnL)
+	}
+
+	// 4. 重试再次查询到同一笔平仓单仍为累计 10 -> 增量=0，绝不能再扣成 0！
+	closed2, snap2 := eng.applyCloseOrderExecution(pos.ID, "cls_part", exchange.OrderResponse{
+		OrderID:     "3001",
+		Status:      "PARTIALLY_FILLED",
+		ExecutedQty: decimal.NewFromInt(10),
+		AvgPrice:    decimal.NewFromInt(11),
+	}, decimal.NewFromInt(11))
+	if closed2 || !snap2.RemainingQty.Equal(decimal.NewFromInt(10)) || !snap2.RealizedPnL.Equal(decimal.NewFromInt(30)) {
+		t.Fatalf("close order double-counted! closed=%v rem=%s pnl=%s", closed2, snap2.RemainingQty, snap2.RealizedPnL)
+	}
+
+	// 5. 同一平仓单继续成交至累计 20 -> 只扣新增的 10，剩余归 0 并 CLOSED，累计盈利 +40U
+	closed3, snap3 := eng.applyCloseOrderExecution(pos.ID, "cls_part", exchange.OrderResponse{
+		OrderID:     "3001",
+		Status:      "FILLED",
+		ExecutedQty: decimal.NewFromInt(20),
+		AvgPrice:    decimal.NewFromInt(11),
+	}, decimal.NewFromInt(11))
+	if !closed3 || !snap3.RemainingQty.IsZero() || !snap3.RealizedPnL.Equal(decimal.NewFromInt(40)) {
+		t.Fatalf("expected clean full close rem=0 pnl=40, got closed=%v rem=%s pnl=%s", closed3, snap3.RemainingQty, snap3.RealizedPnL)
+	}
+}

@@ -144,11 +144,13 @@ func classifyEvent(venue, titleLower, fullLower string) (domain.EventType, strin
 		return domain.EventOther, "ASSET_WIDE", "ASSET_WIDE"
 	}
 
-	// 0.5 币安仅杠杆/借币下架（非现货/合约/全面下架），按策略规范排除
+	// 0.5 币安仅杠杆/借币下架（非现货/合约/全面下架），按策略规范排除（覆盖英/中双语）
 	if venue == "BINANCE" && (strings.Contains(titleLower, "margin will delist") ||
 		strings.Contains(titleLower, "margin and loans will delist") ||
 		strings.Contains(titleLower, "loans will delist") ||
-		strings.Contains(titleLower, "vip loan will delist")) {
+		strings.Contains(titleLower, "vip loan will delist") ||
+		((strings.Contains(titleLower, "杠杆") || strings.Contains(titleLower, "借币") || strings.Contains(titleLower, "借贷")) &&
+			(strings.Contains(titleLower, "下架") || strings.Contains(titleLower, "移除") || strings.Contains(titleLower, "delist")))) {
 		return domain.EventMaintenance, "ASSET_WIDE", "ASSET_WIDE"
 	}
 
@@ -483,8 +485,12 @@ func extractAssets(title, body string, hints []string, evType domain.EventType, 
 	// 若标题未匹配到，补充正文中的永续合约对（如币安批量下架公告正文）、正文括号或 EQN coins_included
 	if len(out) == 0 {
 		if targetType == "FUTURES_CONTRACT" {
-			for _, m := range reFuturesPair.FindAllStringSubmatch(body, 20) {
-				add(m[1])
+			if evType == domain.EventDelisting {
+				extractDelistFuturesAssetsFromBody(body, add)
+			} else {
+				for _, m := range reFuturesPair.FindAllStringSubmatch(body, 20) {
+					add(m[1])
+				}
 			}
 		}
 		for _, m := range reParensTicker.FindAllStringSubmatch(body, 5) {
@@ -495,6 +501,48 @@ func extractAssets(title, body string, hints []string, evType domain.EventType, 
 		}
 	}
 	return out
+}
+
+// extractDelistFuturesAssetsFromBody 按分句切分下架公告正文，仅从含下架/平仓/结算语义且不含“保留/不受影响”的子句提取 XXXUSDT，
+// 防止正文提及“SOLUSDT will remain available”等保留币种时误做空。
+func extractDelistFuturesAssetsFromBody(body string, add func(string)) {
+	delistKw := []string{
+		"delist", "close", "settlement", "settle", "remove", "terminate",
+		"下架", "平仓", "结算", "停止", "终止",
+	}
+	keepKw := []string{
+		"remain", "continue", "not affected", "unaffected", "still available", "will not be",
+		"保留", "不受影响", "继续交易", "照常", "不会下架",
+	}
+	for _, cl := range reClauseSplit.Split(body, -1) {
+		clLower := strings.ToLower(strings.TrimSpace(cl))
+		if clLower == "" {
+			continue
+		}
+		hasKeep := false
+		for _, kw := range keepKw {
+			if strings.Contains(clLower, kw) {
+				hasKeep = true
+				break
+			}
+		}
+		if hasKeep {
+			continue
+		}
+		hasDelist := false
+		for _, kw := range delistKw {
+			if strings.Contains(clLower, kw) {
+				hasDelist = true
+				break
+			}
+		}
+		if !hasDelist {
+			continue
+		}
+		for _, m := range reFuturesPair.FindAllStringSubmatch(cl, 20) {
+			add(m[1])
+		}
+	}
 }
 
 func extractGlobalMarkets(text string) []string {

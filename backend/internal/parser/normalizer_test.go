@@ -294,4 +294,37 @@ func TestNormalize_RealHistoricalNoticesRegression(t *testing.T) {
 			t.Fatalf("标题优先原则失效，正文 KRW 100 million 污染了 %s 的市场: %v", ev.Asset, ev.QuoteMarkets)
 		}
 	}
+
+	// 12. 批量合约下架正文只提取下架子句中的 XXXUSDT，不误抓“保留/不受影响”子句里的 SOLUSDT
+	evBodyFilter := Normalize(domain.RawMessage{
+		Source:      "binance_ws",
+		VenueHint:   "BINANCE",
+		Title:       "Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts",
+		Body:        "PNUTUSDT will be delisted on 2026-12-16. SOLUSDT will remain available for trading.",
+		EventStatus: "CREATED",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evBodyFilter) != 1 || evBodyFilter[0].Asset != "PNUT" {
+		t.Fatalf("批量下架正文应只提取 PNUT（绝不能含 SOL），实际: %+v", evBodyFilter)
+	}
+
+	// 13. 中文杠杆/借币下架必须拦截，不误触发策略 2
+	for _, zhMargin := range []string{
+		"币安杠杆即将下架 PNUT",
+		"币安杠杆及借币将下架 ADX, DCR",
+	} {
+		evZhM := Normalize(domain.RawMessage{
+			Source:      "eqn_rest",
+			VenueHint:   "BINANCE",
+			Title:       zhMargin,
+			CoinsHint:   []string{"PNUT"},
+			EventStatus: "FIRST_SEEN",
+			PublishedAt: now,
+			ReceivedAt:  now,
+		})
+		if len(evZhM) > 0 && evZhM[0].EventType == domain.EventDelisting {
+			t.Fatalf("中文杠杆/借币下架不应触发 DELISTING: %s -> %+v", zhMargin, evZhM)
+		}
+	}
 }
