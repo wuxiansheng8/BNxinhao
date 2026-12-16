@@ -28,27 +28,31 @@
 
     <!-- 右侧主区 -->
     <div class="main-area">
-      <!-- 顶部常驻状态与保命控制栏 -->
+      <!-- 顶部常驻状态与极简液态玻璃控制栏 -->
       <header class="topbar liquid-card">
         <div class="topbar-metrics">
-          <div class="metric-chip">
-            <span class="label">模式</span>
-            <el-tag type="danger" effect="dark" size="small">纯实盘运行</el-tag>
+          <div class="live-status-pill" :class="liveStatusClass">
+            <span class="live-dot"></span>
+            <span>{{ liveStatusText }}</span>
           </div>
+          <span class="topbar-sep"></span>
           <div class="metric-chip">
-            <span class="label">实盘账户</span>
-            <span class="val">{{ store.summary.enabled_accounts_count || 0 }} / {{ store.summary.total_accounts_count || 0 }}</span>
+            <span class="label">账户</span>
+            <span class="val">{{ store.summary.enabled_accounts_count || 0 }}/{{ store.summary.total_accounts_count || 0 }}</span>
           </div>
+          <span class="topbar-sep"></span>
           <div class="metric-chip">
-            <span class="label">合约可用(合)</span>
+            <span class="label">合约</span>
             <span class="val">{{ store.summary.futures_usdt }} U</span>
           </div>
+          <span class="topbar-sep"></span>
           <div class="metric-chip">
-            <span class="label">现货可用(合)</span>
+            <span class="label">现货</span>
             <span class="val">{{ store.summary.spot_usdt }} U</span>
           </div>
+          <span class="topbar-sep"></span>
           <div class="metric-chip">
-            <span class="label">今日盈亏</span>
+            <span class="label">今日</span>
             <span class="val" :class="Number(store.summary.today_pnl) >= 0 ? 'text-green' : 'text-red'">
               {{ Number(store.summary.today_pnl) >= 0 ? '+' : '' }}{{ store.summary.today_pnl }} U
             </span>
@@ -56,26 +60,37 @@
         </div>
 
         <div class="topbar-actions">
-          <el-button circle @click="store.toggleTheme" :title="store.theme === 'dark' ? '切换浅色液态玻璃' : '切换暗夜液态玻璃'">
-            {{ store.theme === 'dark' ? '☀️' : '🌙' }}
-          </el-button>
+          <button
+            type="button"
+            class="theme-pill-switch"
+            @click="store.toggleTheme"
+            :title="store.theme === 'dark' ? '切换浅色液态玻璃' : '切换暗夜液态玻璃'"
+          >
+            <span class="theme-opt" :class="{ active: store.theme === 'light' }">☀</span>
+            <span class="theme-opt" :class="{ active: store.theme === 'dark' }">☾</span>
+          </button>
 
-          <el-button
-            :type="store.summary.risk?.pause_new_orders ? 'success' : 'warning'"
-            plain
+          <button
+            type="button"
+            class="glass-pill-btn"
+            :class="store.summary.risk?.pause_new_orders ? 'is-resume' : 'hover-amber'"
             @click="togglePause"
           >
             {{ store.summary.risk?.pause_new_orders ? '恢复新开仓' : '暂停新开仓' }}
-          </el-button>
+          </button>
 
-          <el-button type="danger" plain @click="closeAll">一键全部平仓</el-button>
+          <button type="button" class="glass-pill-btn hover-rose" @click="closeAll">
+            一键全部平仓
+          </button>
 
-          <el-button
-            :type="store.summary.risk?.emergency_stop ? 'info' : 'danger'"
+          <button
+            type="button"
+            class="glass-pill-btn"
+            :class="store.summary.risk?.emergency_stop ? 'is-stopped' : 'is-danger-focus'"
             @click="toggleEmergencyStop"
           >
             {{ store.summary.risk?.emergency_stop ? '解除紧急停机' : '紧急停机' }}
-          </el-button>
+          </button>
         </div>
       </header>
 
@@ -88,7 +103,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api from '@/api/client'
@@ -96,6 +111,18 @@ import { useDashboardStore } from '@/stores/dashboard'
 
 const store = useDashboardStore()
 const router = useRouter()
+
+const liveStatusClass = computed(() => {
+  if (store.summary.risk?.emergency_stop) return 'is-stop'
+  if (store.summary.risk?.pause_new_orders) return 'is-paused'
+  return 'is-live'
+})
+
+const liveStatusText = computed(() => {
+  if (store.summary.risk?.emergency_stop) return '紧急停机'
+  if (store.summary.risk?.pause_new_orders) return '已暂停'
+  return '实盘'
+})
 
 const menus = [
   { path: '/dashboard', icon: '📊', label: '监控总览' },
@@ -265,13 +292,47 @@ function logout() {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
-  padding: 12px 18px;
+  padding: 10px 18px;
 }
 .topbar-metrics {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 14px;
   flex-wrap: wrap;
+}
+.topbar-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--divider-hairline);
+}
+.live-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
+  color: var(--text-primary);
+}
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.live-status-pill.is-live .live-dot {
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+}
+.live-status-pill.is-paused .live-dot {
+  background: var(--amber);
+  box-shadow: 0 0 8px var(--amber);
+}
+.live-status-pill.is-stop .live-dot {
+  background: var(--red);
+  box-shadow: 0 0 8px var(--red);
 }
 .metric-chip {
   display: flex;
@@ -288,8 +349,79 @@ function logout() {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   flex-wrap: wrap;
+}
+.theme-pill-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--segment-bg);
+  border: 1px solid var(--pill-border);
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+.theme-opt {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  transition: all 0.2s ease;
+}
+.theme-opt.active {
+  background: var(--segment-active-bg);
+  color: var(--text-primary);
+  box-shadow: 0 1px 6px rgba(15, 23, 42, 0.12);
+}
+.glass-pill-btn {
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid var(--pill-border);
+  background: var(--pill-bg);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  transition: all 0.2s ease;
+}
+.glass-pill-btn:hover {
+  background: var(--pill-bg-hover);
+  transform: translateY(-0.5px);
+}
+.glass-pill-btn.hover-amber:hover {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--amber);
+}
+.glass-pill-btn.hover-rose:hover {
+  border-color: rgba(239, 68, 68, 0.42);
+  color: var(--red);
+}
+.glass-pill-btn.is-resume {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: var(--green);
+}
+.glass-pill-btn.is-danger-focus {
+  background: var(--danger-glass-bg);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(235, 87, 97, 0.28);
+}
+.glass-pill-btn.is-danger-focus:hover {
+  background: var(--danger-glass-hover);
+  color: #ffffff;
+}
+.glass-pill-btn.is-stopped {
+  background: var(--segment-bg);
+  border-color: rgba(239, 68, 68, 0.5);
+  color: var(--red);
 }
 .content-wrap {
   flex: 1;
