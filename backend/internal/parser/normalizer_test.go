@@ -355,6 +355,14 @@ func TestNormalize_RealHistoricalNoticesRegression(t *testing.T) {
   </tr>
 </tbody>
 </table>
+<table>
+<thead>
+  <tr><th>디지털 자산</th><th>전일 종가</th><th>최근 시세</th></tr>
+</thead>
+<tbody>
+  <tr><td>COOKIE</td><td>7.5 KRW</td><td>7.8 KRW</td></tr>
+</tbody>
+</table>
 The per-withdrawal limit is set to the equivalent of KRW 100 million.`,
 		CoinsHint:   []string{"AEON", "COOKIE"},
 		EventStatus: "FIRST_SEEN",

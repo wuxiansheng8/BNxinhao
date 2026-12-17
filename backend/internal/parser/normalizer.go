@@ -20,6 +20,7 @@ var (
 	reWillDelistEn = regexp.MustCompile(`(?i)(?:will\s+delist|notice\s+of\s+delisting|removal\s+of\s+trading\s+pairs|will\s+remove|termination\s+of\s+trading\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
 	reUpperToken   = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,14})\b`)
 	reClauseSplit  = regexp.MustCompile(`[;；。.\r\n]+`)
+	reHTMLTable    = regexp.MustCompile(`(?is)<table\b[^>]*>(.*?)</table>`)
 	reHTMLTableRow = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
 	reHTMLTableTD  = regexp.MustCompile(`(?is)<td\b[^>]*>(.*?)</td>`)
 	reHTMLTagStrip = regexp.MustCompile(`<[^>]+>`)
@@ -320,11 +321,29 @@ func extractPerAssetMarkets(title, body string, hints []string, evType domain.Ev
 	return res
 }
 
-// extractHTMLTableAssetMarkets 解析 Upbit 官方正文中的 HTML 表格，按行精准提取第 1 列币种代码与第 2 列支持市场。
+// extractHTMLTableAssetMarkets 解析 Upbit 官方正文中的 HTML 表格，优先仅解析表头含「마켓 / Market」的市场表，
+// 自动跳过同页的「前日参考价表(전일 종가)」与「合约地址表(컨트랙트 주소)」，按行精准提取第 1 列币种与第 2 列市场。
 func extractHTMLTableAssetMarkets(body string) []assetMarket {
+	scanTarget := body
+	if tables := reHTMLTable.FindAllStringSubmatch(body, -1); len(tables) > 0 {
+		var marketTables []string
+		for _, tb := range tables {
+			rows := reHTMLTableRow.FindAllStringSubmatch(tb[1], 1)
+			if len(rows) > 0 {
+				hdr := strings.ToLower(reHTMLTagStrip.ReplaceAllString(rows[0][1], " "))
+				if strings.Contains(hdr, "마켓") || strings.Contains(hdr, "market") {
+					marketTables = append(marketTables, tb[1])
+				}
+			}
+		}
+		if len(marketTables) > 0 {
+			scanTarget = strings.Join(marketTables, "\n")
+		}
+	}
+
 	seen := make(map[string]map[string]bool)
 	order := make([]string, 0)
-	for _, rowMatch := range reHTMLTableRow.FindAllStringSubmatch(body, -1) {
+	for _, rowMatch := range reHTMLTableRow.FindAllStringSubmatch(scanTarget, -1) {
 		tds := reHTMLTableTD.FindAllStringSubmatch(rowMatch[1], -1)
 		if len(tds) < 2 {
 			continue
