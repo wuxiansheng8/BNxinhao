@@ -11,7 +11,7 @@ import (
 
 // RawMessage 表示任意信号源适配器输出的标准原始消息结构。
 type RawMessage struct {
-	Source          string    `json:"source"`            // binance_ws, upbit_ws, bithumb_rest, eqn_ws, eqn_rest
+	Source          string    `json:"source"`            // binance_ws, bithumb_rest, eqn_ws, eqn_rest
 	VenueHint       string    `json:"venue_hint"`        // BINANCE, UPBIT, BITHUMB, ""
 	SourceMessageID string    `json:"source_message_id"` // 消息源自带 ID
 	EventStatus     string    `json:"event_status"`      // CREATED, UPDATED, FIRST_SEEN, UNKNOWN
@@ -372,12 +372,10 @@ type APICredentials struct {
 	BinanceKeyType      string           `json:"binance_key_type,omitempty"`
 	BinanceAPIKey       string           `json:"binance_api_key,omitempty"`
 	BinanceAPISecret    string           `json:"binance_api_secret,omitempty"`
-	UpbitAccessKey      string           `json:"upbit_access_key"`
-	UpbitSecretKey      string           `json:"upbit_secret_key"`
+	UpbitProxyURL       string           `json:"upbit_proxy_url"` // 可选：仅当 Upbit 上新标题不含市场时，按需发1次请求拉取官方正文表格
 	EnableEqnWS         bool             `json:"enable_eqn_ws"`
 	EnableEqnREST       bool             `json:"enable_eqn_rest"`
 	EnableBinanceNotice bool             `json:"enable_binance_notice"`
-	EnableUpbitNotice   bool             `json:"enable_upbit_notice"`
 	EnableBithumbNotice bool             `json:"enable_bithumb_notice"`
 }
 

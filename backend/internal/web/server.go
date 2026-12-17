@@ -20,6 +20,7 @@ import (
 	"github.com/wuxiansheng8/BNxinhao/backend/internal/domain"
 	"github.com/wuxiansheng8/BNxinhao/backend/internal/engine"
 	"github.com/wuxiansheng8/BNxinhao/backend/internal/logger"
+	"github.com/wuxiansheng8/BNxinhao/backend/internal/sources"
 	"github.com/wuxiansheng8/BNxinhao/backend/internal/store"
 	"github.com/wuxiansheng8/BNxinhao/backend/webembed"
 )
@@ -181,6 +182,7 @@ func (s *Server) registerRoutes() {
 
 		auth.GET("/settings", s.handleGetSettings)
 		auth.POST("/settings/api", s.handleSaveAPICredentials)
+		auth.POST("/settings/upbit-proxy/test", s.handleTestUpbitProxy)
 		auth.POST("/settings/binance-accounts", s.handleSaveBinanceAccount)
 		auth.PUT("/settings/binance-accounts/:id", s.handleSaveBinanceAccount)
 		auth.PUT("/settings/binance-accounts/:id/toggle", s.handleToggleBinanceAccount)
@@ -712,12 +714,11 @@ func (s *Server) handleGetSettings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"binance_accounts": s.buildAccountStatuses(creds),
 		"api": map[string]any{
-			"upbit_access_key_mask": config.MaskSecret(creds.UpbitAccessKey),
-			"upbit_has_secret":      creds.UpbitSecretKey != "",
+			"upbit_proxy_mask":      config.MaskSecret(creds.UpbitProxyURL),
+			"upbit_has_proxy":       creds.UpbitProxyURL != "",
 			"enable_eqn_ws":         creds.EnableEqnWS,
 			"enable_eqn_rest":       creds.EnableEqnREST,
 			"enable_binance_notice": creds.EnableBinanceNotice,
-			"enable_upbit_notice":   creds.EnableUpbitNotice,
 			"enable_bithumb_notice": creds.EnableBithumbNotice,
 		},
 		"telegram": map[string]any{
@@ -743,12 +744,11 @@ func (s *Server) handleGetSettings(c *gin.Context) {
 
 func (s *Server) handleSaveAPICredentials(c *gin.Context) {
 	var req struct {
-		UpbitAccessKey      string `json:"upbit_access_key"`
-		UpbitSecretKey      string `json:"upbit_secret_key"`
+		UpbitProxyURL       string `json:"upbit_proxy_url"`
+		ClearUpbitProxy     bool   `json:"clear_upbit_proxy"`
 		EnableEqnWS         bool   `json:"enable_eqn_ws"`
 		EnableEqnREST       bool   `json:"enable_eqn_rest"`
 		EnableBinanceNotice bool   `json:"enable_binance_notice"`
-		EnableUpbitNotice   bool   `json:"enable_upbit_notice"`
 		EnableBithumbNotice bool   `json:"enable_bithumb_notice"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -757,16 +757,17 @@ func (s *Server) handleSaveAPICredentials(c *gin.Context) {
 	}
 
 	cur, _ := s.store.GetAPICredentials()
-	if strings.TrimSpace(req.UpbitAccessKey) != "" {
-		cur.UpbitAccessKey = strings.TrimSpace(req.UpbitAccessKey)
-	}
-	if strings.TrimSpace(req.UpbitSecretKey) != "" {
-		cur.UpbitSecretKey = strings.TrimSpace(req.UpbitSecretKey)
+	if req.ClearUpbitProxy {
+		cur.UpbitProxyURL = ""
+	} else if p := strings.TrimSpace(req.UpbitProxyURL); p != "" {
+		if idx := strings.Index(p, "#"); idx >= 0 {
+			p = strings.TrimSpace(p[:idx])
+		}
+		cur.UpbitProxyURL = p
 	}
 	cur.EnableEqnWS = req.EnableEqnWS
 	cur.EnableEqnREST = req.EnableEqnREST
 	cur.EnableBinanceNotice = req.EnableBinanceNotice
-	cur.EnableUpbitNotice = req.EnableUpbitNotice
 	cur.EnableBithumbNotice = req.EnableBithumbNotice
 
 	if err := s.store.SaveAPICredentials(cur); err != nil {
@@ -776,6 +777,31 @@ func (s *Server) handleSaveAPICredentials(c *gin.Context) {
 	s.engine.ApplyNewCredentials(context.Background(), cur)
 	s.log.Info("系统", "", "信号源与 Upbit 接入配置已保存并热加载")
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+func (s *Server) handleTestUpbitProxy(c *gin.Context) {
+	var req struct {
+		UpbitProxyURL string `json:"upbit_proxy_url"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	proxyURL := strings.TrimSpace(req.UpbitProxyURL)
+	if proxyURL == "" {
+		cur, _ := s.store.GetAPICredentials()
+		proxyURL = strings.TrimSpace(cur.UpbitProxyURL)
+	}
+	if proxyURL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先填入 Upbit 正文代理地址"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	defer cancel()
+	ms, latestTitle, err := sources.TestUpbitProxy(ctx, proxyURL)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "latency_ms": ms})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "latency_ms": ms, "latest_title": latestTitle})
 }
 
 // handleSaveBinanceAccount 支持通过“+”新增或编辑任意独立币安实盘账户，并强制执行 DEC-07 提现高危拦截。

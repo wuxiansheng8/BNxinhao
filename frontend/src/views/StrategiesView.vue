@@ -111,7 +111,6 @@
             </el-form-item>
             <el-form-item label="允许消息源(空=全部)">
               <el-checkbox-group v-model="editing.trigger.allowed_sources">
-                <el-checkbox value="upbit_ws">Upbit WS</el-checkbox>
                 <el-checkbox value="binance_ws">币安公告 WS</el-checkbox>
                 <el-checkbox value="bithumb_rest">Bithumb REST</el-checkbox>
                 <el-checkbox value="eqn_ws">EQN WS</el-checkbox>

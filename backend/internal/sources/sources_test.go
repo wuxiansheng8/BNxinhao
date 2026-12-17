@@ -40,20 +40,6 @@ func TestParseEqnRESTPayload_OfficialItemsSchema(t *testing.T) {
 	}
 }
 
-func TestNormalizeUpbitEventStatus_FailClosed(t *testing.T) {
-	if got := normalizeUpbitEventStatus("CREATED"); got != "CREATED" {
-		t.Fatalf("expected CREATED, got %s", got)
-	}
-	if got := normalizeUpbitEventStatus("UPDATED"); got != "UPDATED" {
-		t.Fatalf("expected UPDATED, got %s", got)
-	}
-	for _, unknown := range []string{"", "DELETED", "REVISED", "UNKNOWN_FUTURE_STATUS"} {
-		if got := normalizeUpbitEventStatus(unknown); got != "UNKNOWN" {
-			t.Fatalf("status %q must fail-closed to UNKNOWN, got %q", unknown, got)
-		}
-	}
-}
-
 func TestExtractEqnAISummary_BatchDelistGUA(t *testing.T) {
 	raw := []byte(`{
 		"items": [
@@ -115,5 +101,17 @@ func TestParseEqnWSFrame_MultiFieldCompat(t *testing.T) {
 	// 3. 空标题帧返回 ok=false（触发告警日志便于排查）
 	if _, _, _, _, _, ok3 := parseEqnWSFrame([]byte(`{"source":"UPBIT"}`)); ok3 {
 		t.Fatalf("expected ok=false for empty title frame")
+	}
+}
+
+func TestExtractUpbitNoticeID(t *testing.T) {
+	if got := ExtractUpbitNoticeID("https://upbit.com/service_center/notice?id=6908"); got != "6908" {
+		t.Fatalf("expected 6908, got %q", got)
+	}
+	if got := ExtractUpbitNoticeID("https://www.upbit.com/service_center/notice?id=a89a6455-4527&view=share"); got != "a89a6455-4527" {
+		t.Fatalf("expected uuid, got %q", got)
+	}
+	if got := ExtractUpbitNoticeID("https://eqn.news/main/23375"); got != "" {
+		t.Fatalf("expected empty for non-upbit url, got %q", got)
 	}
 }

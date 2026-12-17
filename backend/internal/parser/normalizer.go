@@ -20,6 +20,9 @@ var (
 	reWillDelistEn = regexp.MustCompile(`(?i)(?:will\s+delist|notice\s+of\s+delisting|removal\s+of\s+trading\s+pairs|will\s+remove|termination\s+of\s+trading\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
 	reUpperToken   = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,14})\b`)
 	reClauseSplit  = regexp.MustCompile(`[;；。.\r\n]+`)
+	reHTMLTableRow = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
+	reHTMLTableTD  = regexp.MustCompile(`(?is)<td\b[^>]*>(.*?)</td>`)
+	reHTMLTagStrip = regexp.MustCompile(`<[^>]+>`)
 )
 
 var stopWords = map[string]bool{
@@ -243,6 +246,13 @@ type assetMarket struct {
 func extractPerAssetMarkets(title, body string, hints []string, evType domain.EventType, targetType string) []assetMarket {
 	combined := title + "\n" + body
 
+	// 0. 最高优先级：Upbit 官方公告正文结构化 HTML <table> 表格（如 <tr><td>낫코인(NOT)</td><td>KRW, USDT</td>...</tr>）
+	if evType == domain.EventListing && strings.Contains(strings.ToLower(body), "<td") {
+		if tbl := extractHTMLTableAssetMarkets(body); len(tbl) > 0 {
+			return tbl
+		}
+	}
+
 	// 1. 优先尝试匹配多币种显式对应格式，例如 "XYZ (KRW, USDT), ABC (KRW)"
 	if matches := reMultiLineKo.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
 		seen := make(map[string]map[string]bool)
@@ -308,6 +318,62 @@ func extractPerAssetMarkets(title, body string, hints []string, evType domain.Ev
 		res = append(res, assetMarket{Asset: a, Markets: markets})
 	}
 	return res
+}
+
+// extractHTMLTableAssetMarkets 解析 Upbit 官方正文中的 HTML 表格，按行精准提取第 1 列币种代码与第 2 列支持市场。
+func extractHTMLTableAssetMarkets(body string) []assetMarket {
+	seen := make(map[string]map[string]bool)
+	order := make([]string, 0)
+	for _, rowMatch := range reHTMLTableRow.FindAllStringSubmatch(body, -1) {
+		tds := reHTMLTableTD.FindAllStringSubmatch(rowMatch[1], -1)
+		if len(tds) < 2 {
+			continue
+		}
+		col0 := strings.TrimSpace(reHTMLTagStrip.ReplaceAllString(tds[0][1], " "))
+		col1 := strings.TrimSpace(reHTMLTagStrip.ReplaceAllString(tds[1][1], " "))
+		mkts := extractGlobalMarkets(col1)
+		if len(mkts) == 0 {
+			continue
+		}
+		// 第 1 列优先取括号内英文 Ticker（如 "낫코인(NOT)" -> "NOT"），其次取独立纯大写 Token
+		var assets []string
+		for _, m := range reParensTicker.FindAllStringSubmatch(col0, -1) {
+			a := strings.ToUpper(strings.TrimSpace(m[1]))
+			if a != "" && !stopWords[a] {
+				assets = append(assets, a)
+			}
+		}
+		if len(assets) == 0 {
+			for _, m := range reUpperToken.FindAllStringSubmatch(col0, -1) {
+				a := strings.ToUpper(strings.TrimSpace(m[1]))
+				if a != "" && !stopWords[a] {
+					assets = append(assets, a)
+				}
+			}
+		}
+		for _, a := range assets {
+			if _, ok := seen[a]; !ok {
+				seen[a] = make(map[string]bool)
+				order = append(order, a)
+			}
+			for _, mk := range mkts {
+				seen[a][mk] = true
+			}
+		}
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	out := make([]assetMarket, 0, len(order))
+	for _, a := range order {
+		mkList := make([]string, 0, len(seen[a]))
+		for mk := range seen[a] {
+			mkList = append(mkList, mk)
+		}
+		sort.Strings(mkList)
+		out = append(out, assetMarket{Asset: a, Markets: mkList})
+	}
+	return out
 }
 
 // extractClauseAssetMarkets 按分句拆解正文，仅从包含明确上币市场语义的子句中提取“币种组 -> 市场组”映射，

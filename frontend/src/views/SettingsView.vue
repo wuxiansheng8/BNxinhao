@@ -93,16 +93,25 @@
               <el-checkbox v-model="apiForm.enable_eqn_ws">EQN 主频道 WS</el-checkbox>
               <el-checkbox v-model="apiForm.enable_eqn_rest">EQN REST (币安/韩所)</el-checkbox>
               <el-checkbox v-model="apiForm.enable_binance_notice">币安官方公告 WS</el-checkbox>
-              <el-checkbox v-model="apiForm.enable_upbit_notice">Upbit 官方公告 WS</el-checkbox>
               <el-checkbox v-model="apiForm.enable_bithumb_notice">Bithumb 官方 REST</el-checkbox>
             </div>
           </el-form-item>
 
-          <el-form-item label="Upbit Access Key">
-            <el-input v-model="apiForm.upbit_access_key" :placeholder="apiMask.upbit_access_key_mask || '可选：仅直连韩国 Upbit 私有公告 WS 需要'" />
-          </el-form-item>
-          <el-form-item label="Upbit Secret Key">
-            <el-input v-model="apiForm.upbit_secret_key" type="password" show-password :placeholder="apiMask.upbit_has_secret ? '已加密保存（留空保持不变）' : '可选'" />
+          <el-form-item label="Upbit 正文代理">
+            <div style="display: flex; gap: 8px; width: 100%">
+              <el-input
+                v-model="apiForm.upbit_proxy_url"
+                type="password"
+                show-password
+                :placeholder="apiMask.upbit_has_proxy ? '已加密保存（留空保持不变）' : '可选：http://账号:密码@IP:端口（仅多币无市场标题时按需拉1次官方表格）'"
+                style="flex: 1"
+              />
+              <el-button :loading="testingUpbitProxy" @click="testUpbitProxy">测试连通性</el-button>
+              <el-button v-if="apiMask.upbit_has_proxy" type="danger" plain @click="clearUpbitProxy">清空</el-button>
+            </div>
+            <div class="text-muted" style="font-size: 12px; margin-top: 4px; line-height: 1.5">
+              平时 0 请求防 429，仅在 EQN 推送 Upbit 多币上新且标题未写市场时按需拉 1 次官方正文表格；完全不影响币安 1ms 直连。
+            </div>
           </el-form-item>
 
           <el-form-item>
@@ -304,6 +313,7 @@ import { useDashboardStore, type BinanceAccountStatus } from '@/stores/dashboard
 const store = useDashboardStore()
 const activeTab = ref('api')
 const savingAPI = ref(false)
+const testingUpbitProxy = ref(false)
 
 const binanceAccounts = ref<BinanceAccountStatus[]>([])
 const accDialogVisible = ref(false)
@@ -323,12 +333,10 @@ const accForm = ref({
 
 const apiMask = ref<any>({})
 const apiForm = ref({
-  upbit_access_key: '',
-  upbit_secret_key: '',
+  upbit_proxy_url: '',
   enable_eqn_ws: true,
   enable_eqn_rest: true,
   enable_binance_notice: true,
-  enable_upbit_notice: false,
   enable_bithumb_notice: true
 })
 
@@ -378,7 +386,6 @@ async function loadAll() {
   apiForm.value.enable_eqn_ws = !!data.api?.enable_eqn_ws
   apiForm.value.enable_eqn_rest = !!data.api?.enable_eqn_rest
   apiForm.value.enable_binance_notice = !!data.api?.enable_binance_notice
-  apiForm.value.enable_upbit_notice = !!data.api?.enable_upbit_notice
   apiForm.value.enable_bithumb_notice = !!data.api?.enable_bithumb_notice
 
   tgMask.value = data.telegram || {}
@@ -508,12 +515,39 @@ async function saveSourcesAndUpbit() {
   savingAPI.value = true
   try {
     await api.post('/settings/api', apiForm.value)
-    apiForm.value.upbit_access_key = ''
-    apiForm.value.upbit_secret_key = ''
+    apiForm.value.upbit_proxy_url = ''
     ElMessage.success('信号源配置已保存并热加载')
     loadAll()
   } catch (err: any) {
     ElMessage.error(err.response?.data?.error || '保存失败')
+  } finally {
+    savingAPI.value = false
+  }
+}
+
+async function testUpbitProxy() {
+  testingUpbitProxy.value = true
+  try {
+    const { data } = await api.post('/settings/upbit-proxy/test', {
+      upbit_proxy_url: apiForm.value.upbit_proxy_url
+    })
+    ElMessage.success(`Upbit 代理连通成功 (${data.latency_ms}ms) · 最新公告: ${String(data.latest_title || '').slice(0, 36)}`)
+  } catch (err: any) {
+    ElMessage.error(err.response?.data?.error || 'Upbit 代理测试失败')
+  } finally {
+    testingUpbitProxy.value = false
+  }
+}
+
+async function clearUpbitProxy() {
+  savingAPI.value = true
+  try {
+    await api.post('/settings/api', { ...apiForm.value, upbit_proxy_url: '', clear_upbit_proxy: true })
+    apiForm.value.upbit_proxy_url = ''
+    ElMessage.success('已清空 Upbit 正文代理')
+    loadAll()
+  } catch (err: any) {
+    ElMessage.error(err.response?.data?.error || '操作失败')
   } finally {
     savingAPI.value = false
   }

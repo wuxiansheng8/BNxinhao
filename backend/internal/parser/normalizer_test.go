@@ -327,4 +327,56 @@ func TestNormalize_RealHistoricalNoticesRegression(t *testing.T) {
 			t.Fatalf("中文杠杆/借币下架不应触发 DELISTING: %s -> %+v", zhMargin, evZhM)
 		}
 	}
+
+	// 14. 2026-12-17 Upbit 官方正文 HTML <table> 真实案例 (id=6908: NOT=KRW/USDT, AEON/COOKIE=BTC/USDT)
+	evUpbitTable := Normalize(domain.RawMessage{
+		Source: "eqn_rest",
+		Title:  "NOT、AEON、COOKIE 新增交易支持公告",
+		Body: `UPBIT LISTING
+<table>
+<thead>
+  <tr><th>디지털 자산</th><th>마켓</th><th>네트워크</th></tr>
+</thead>
+<tbody>
+  <tr>
+    <td>낫코인(NOT)</td>
+    <td>KRW, USDT</td>
+    <td>The Open Network</td>
+  </tr>
+  <tr>
+    <td>이온(AEON)</td>
+    <td>BTC, USDT</td>
+    <td>BNB Smart Chain</td>
+  </tr>
+  <tr>
+    <td>쿠키다오(COOKIE)</td>
+    <td>BTC, USDT</td>
+    <td>BNB Smart Chain</td>
+  </tr>
+</tbody>
+</table>
+The per-withdrawal limit is set to the equivalent of KRW 100 million.`,
+		CoinsHint:   []string{"AEON", "COOKIE"},
+		EventStatus: "FIRST_SEEN",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evUpbitTable) != 3 {
+		t.Fatalf("Upbit HTML 表格期望拆出 3 个币种，实际: %+v", evUpbitTable)
+	}
+	tblMkts := map[string][]string{}
+	for _, ev := range evUpbitTable {
+		if !ev.MarketComplete {
+			t.Fatalf("Upbit HTML 表格拆出的 %s 应为 MarketComplete=true", ev.Asset)
+		}
+		tblMkts[ev.Asset] = ev.QuoteMarkets
+	}
+	if len(tblMkts["NOT"]) != 2 || tblMkts["NOT"][0] != "KRW" || tblMkts["NOT"][1] != "USDT" {
+		t.Fatalf("NOT 期望 [KRW USDT]，实际: %v", tblMkts["NOT"])
+	}
+	for _, nonKRW := range []string{"AEON", "COOKIE"} {
+		if len(tblMkts[nonKRW]) != 2 || tblMkts[nonKRW][0] != "BTC" || tblMkts[nonKRW][1] != "USDT" {
+			t.Fatalf("%s 期望 [BTC USDT]，实际: %v", nonKRW, tblMkts[nonKRW])
+		}
+	}
 }

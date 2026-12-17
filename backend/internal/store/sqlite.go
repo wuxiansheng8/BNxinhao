@@ -457,7 +457,6 @@ func (s *Store) seedDefaults(cfg *config.Config) error {
 			EnableEqnWS:         true,
 			EnableEqnREST:       true,
 			EnableBinanceNotice: true,
-			EnableUpbitNotice:   false,
 			EnableBithumbNotice: true,
 		}
 		_ = s.SaveAPICredentials(defCreds)
@@ -534,7 +533,7 @@ func (s *Store) SaveAPICredentials(c domain.APICredentials) error {
 	c.BinanceAPIKey = ""
 	c.BinanceAPISecret = ""
 
-	if c.UpbitSecretKey, err = config.EncryptSecret(s.masterKey, c.UpbitSecretKey); err != nil {
+	if c.UpbitProxyURL, err = config.EncryptSecret(s.masterKey, c.UpbitProxyURL); err != nil {
 		return err
 	}
 	b, _ := json.Marshal(c)
@@ -555,7 +554,7 @@ func (s *Store) GetAPICredentials() (domain.APICredentials, error) {
 	if c.BinanceAPISecret, err = config.DecryptSecret(s.masterKey, c.BinanceAPISecret); err != nil {
 		return c, err
 	}
-	if c.UpbitSecretKey, err = config.DecryptSecret(s.masterKey, c.UpbitSecretKey); err != nil {
+	if c.UpbitProxyURL, err = config.DecryptSecret(s.masterKey, c.UpbitProxyURL); err != nil {
 		return c, err
 	}
 	for i := range c.BinanceAccounts {
