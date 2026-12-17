@@ -123,7 +123,8 @@ func (e *EqnREST) Start(ctx context.Context, out chan<- domain.RawMessage) error
 	e.pollChannel(ctx, "korea", out, true)
 	e.log.Info("公告", "", "EQN REST 辅助频道 (binance/korea) 已启动")
 
-	ticker := time.NewTicker(2 * time.Second)
+	// 每 500ms 交替轮询 binance 与 korea，实现单频道每秒 1 次高频抓取且错峰不突发
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	toggle := false
 	for {

@@ -100,3 +100,20 @@ func TestExtractEqnAISummary_BatchDelistGUA(t *testing.T) {
 		}
 	}
 }
+
+func TestParseEqnWSFrame_MultiFieldCompat(t *testing.T) {
+	// 1. 标准 news_title
+	title, src, u, coins, ts, ok := parseEqnWSFrame([]byte(`{"source_name":"UPBIT LISTING","news_title":"UPBIT LISTING: IOTX KRW, USDT","coins_included":["IOTX"],"url":"https://eqn.news/main/1","timestamp":1797400000}`))
+	if !ok || title != "UPBIT LISTING: IOTX KRW, USDT" || src != "UPBIT LISTING" || u != "https://eqn.news/main/1" || len(coins) != 1 || ts != 1797400000 {
+		t.Fatalf("standard frame parse failed: ok=%v title=%q src=%q coins=%v", ok, title, src, coins)
+	}
+	// 2. news_title 为空/null 时自动兼容 zh / source / coins 字段
+	title2, src2, _, coins2, _, ok2 := parseEqnWSFrame([]byte(`{"source":"UPBIT LISTING","news_title":null,"zh":"NOT、AEON、COOKIE 新增交易支持公告","coins":["AEON","COOKIE"],"url":"https://eqn.news/main/23375","timestamp":1797474612}`))
+	if !ok2 || title2 != "NOT、AEON、COOKIE 新增交易支持公告" || src2 != "UPBIT LISTING" || len(coins2) != 2 {
+		t.Fatalf("zh fallback frame parse failed: ok=%v title=%q src=%q coins=%v", ok2, title2, src2, coins2)
+	}
+	// 3. 空标题帧返回 ok=false（触发告警日志便于排查）
+	if _, _, _, _, _, ok3 := parseEqnWSFrame([]byte(`{"source":"UPBIT"}`)); ok3 {
+		t.Fatalf("expected ok=false for empty title frame")
+	}
+}
