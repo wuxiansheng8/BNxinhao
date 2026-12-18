@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,9 +17,16 @@ import (
 )
 
 const (
-	maxStreamsPerConn    = 150 // 单连接 150 流（低于币安官方 200 流上限），采用 JSON SUBSCRIBE 彻底避免 414 URL 过长
-	futuresBookTickerURL = "wss://fstream.binance.com/public/stream"
-	spotBookTickerURL    = "wss://stream.binance.com:9443/stream"
+	// 币安官方全市场精简行情流（每秒 1 帧，仅推送有成交变动的交易对）
+	futuresMiniTickerURL = "wss://fstream.binance.com/market/ws/!miniTicker@arr"
+	spotMiniTickerURL    = "wss://stream.binance.com:9443/ws/!miniTicker@arr"
+
+	// 启动一次性价格预热接口，避免低流动性冷门币在首笔成交前缺失初始价
+	futuresPriceSeedURL = "https://fapi.binance.com/fapi/v1/ticker/price"
+	spotPriceSeedURL    = "https://api.binance.com/api/v3/ticker/price"
+
+	// 行情流静音超时：!miniTicker@arr 每秒推送 1 帧，超过 30 秒无任何数据判定为僵死连接并主动重连
+	miniTickerReadTimeout = 30 * time.Second
 )
 
 type priceSample struct {
@@ -31,37 +39,38 @@ type tickerBucket struct {
 	history []priceSample // 保留最近 ~90 秒用于防追涨追跌窗口对比
 }
 
-type combinedStreamFrame struct {
-	ID     int             `json:"id"`
-	Result json.RawMessage `json:"result"`
-	Error  *struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	} `json:"error"`
-	Stream string `json:"stream"`
-	Data   struct {
-		Symbol   string `json:"s"`
-		BidPrice string `json:"b"`
-		BidQty   string `json:"B"`
-		AskPrice string `json:"a"`
-		AskQty   string `json:"A"`
-	} `json:"data"`
+type miniTickerItem struct {
+	EventType string `json:"e"`
+	EventTime int64  `json:"E"`
+	Symbol    string `json:"s"`
+	Close     string `json:"c"`
 }
 
-// BookTickerHub 分片订阅所有符合 DEC-04 的单交易对 <symbol>@bookTicker，维护实时盘口与短周期价格轨迹。
+type priceSeedItem struct {
+	Symbol string `json:"symbol"`
+	Price  string `json:"price"`
+}
+
+type parsedTickerUpdate struct {
+	symbol string
+	price  decimal.Decimal
+}
+
+// BookTickerHub 通过币安官方全市场 !miniTicker@arr（合约 1 条 + 现货 1 条，每秒 1 帧）
+// 维护全市场 USDT 交易对最新价与 90 秒短周期价格轨迹。
 type BookTickerHub struct {
 	mu      sync.RWMutex
 	futures map[string]*tickerBucket
 	spot    map[string]*tickerBucket
 
-	futConnected  atomic.Int32
-	futTotalShard atomic.Int32
+	futConnected  atomic.Bool
 	futLastMsgAt  atomic.Int64
+	futFrameCount atomic.Int64
 	futLastErr    string
 
-	spotConnected  atomic.Int32
-	spotTotalShard atomic.Int32
+	spotConnected  atomic.Bool
 	spotLastMsgAt  atomic.Int64
+	spotFrameCount atomic.Int64
 	spotLastErr    string
 
 	log    *logger.Logger
@@ -77,7 +86,7 @@ func NewBookTickerHub(log *logger.Logger) *BookTickerHub {
 	}
 }
 
-// Start 根据 SymbolCache 自动按每组 <=150 个流分片启动合约(/public/stream)与现货实时行情 WS。
+// Start 启动币安合约 + 现货全市场 !miniTicker@arr 实时行情流，并异步做一次初始价预热。
 func (h *BookTickerHub) Start(parent context.Context, cache *SymbolCache) {
 	h.Stop()
 	ctx, cancel := context.WithCancel(parent)
@@ -85,34 +94,33 @@ func (h *BookTickerHub) Start(parent context.Context, cache *SymbolCache) {
 	h.cancel = cancel
 	h.mu.Unlock()
 
-	futSyms := cache.AllFuturesSymbols()
-	spotSyms := cache.AllSpotSymbols()
+	futAllowed := buildAllowedSet(cache.AllFuturesSymbols())
+	spotAllowed := buildAllowedSet(cache.AllSpotSymbols())
 
-	futChunks := chunkSymbols(futSyms, maxStreamsPerConn)
-	spotChunks := chunkSymbols(spotSyms, maxStreamsPerConn)
-	h.futTotalShard.Store(int32(len(futChunks)))
-	h.spotTotalShard.Store(int32(len(spotChunks)))
+	// 启动后异步拉取一次全市场当前价，确保极冷门小币在首笔成交到来前已有基线价
+	h.wg.Add(2)
+	go func() {
+		defer h.wg.Done()
+		h.seedPrices(ctx, "FUTURES", futuresPriceSeedURL, futAllowed)
+	}()
+	go func() {
+		defer h.wg.Done()
+		h.seedPrices(ctx, "SPOT", spotPriceSeedURL, spotAllowed)
+	}()
 
-	for idx, ch := range futChunks {
-		shard := ch
-		i := idx
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
-			h.runShard(ctx, "FUTURES", futuresBookTickerURL, shard, i)
-		}()
-	}
-	for idx, ch := range spotChunks {
-		shard := ch
-		i := idx
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
-			h.runShard(ctx, "SPOT", spotBookTickerURL, shard, i)
-		}()
-	}
-	h.log.Info("系统", "", "币安实时行情分片已启动：合约(/public/stream) %d 分片(%d 交易对)，现货 %d 分片(%d 交易对)",
-		len(futChunks), len(futSyms), len(spotChunks), len(spotSyms))
+	// 合约 1 条 + 现货 1 条全市场 !miniTicker@arr 长连接
+	h.wg.Add(2)
+	go func() {
+		defer h.wg.Done()
+		h.runStream(ctx, "FUTURES", futuresMiniTickerURL, futAllowed)
+	}()
+	go func() {
+		defer h.wg.Done()
+		h.runStream(ctx, "SPOT", spotMiniTickerURL, spotAllowed)
+	}()
+
+	h.log.Info("系统", "", "币安实时行情已启动 (!miniTicker@arr 全市场模式)：合约 1 条连接(%d 交易对)，现货 1 条连接(%d 交易对)",
+		len(futAllowed), len(spotAllowed))
 }
 
 func (h *BookTickerHub) Stop() {
@@ -126,56 +134,46 @@ func (h *BookTickerHub) Stop() {
 	}
 }
 
-// Statuses 分别返回币安合约行情与现货行情的独立健康状态卡（仅在全部分片确认订阅成功且收到数据时全绿）。
+// Statuses 分别返回币安合约行情与现货行情的独立健康状态卡。
 func (h *BookTickerHub) Statuses() []domain.SourceHealth {
 	h.mu.RLock()
 	futErr := h.futLastErr
 	spotErr := h.spotLastErr
 	h.mu.RUnlock()
 
-	futConn := h.futConnected.Load()
-	futTotal := h.futTotalShard.Load()
-	spotConn := h.spotConnected.Load()
-	spotTotal := h.spotTotalShard.Load()
-
 	return []domain.SourceHealth{
 		{
 			Name:          "binance_futures_bookticker",
-			Label:         fmt.Sprintf("币安合约行情 (%d/%d分片)", futConn, futTotal),
+			Label:         "币安合约行情 (全市场)",
 			Enabled:       true,
-			Connected:     futTotal > 0 && futConn == futTotal,
+			Connected:     h.futConnected.Load(),
 			LatencyMs:     0,
 			LastMessageAt: h.futLastMsgAt.Load(),
 			LastError:     futErr,
+			MessageCount:  h.futFrameCount.Load(),
 		},
 		{
 			Name:          "binance_spot_bookticker",
-			Label:         fmt.Sprintf("币安现货行情 (%d/%d分片)", spotConn, spotTotal),
+			Label:         "币安现货行情 (全市场)",
 			Enabled:       true,
-			Connected:     spotTotal > 0 && spotConn == spotTotal,
+			Connected:     h.spotConnected.Load(),
 			LatencyMs:     0,
 			LastMessageAt: h.spotLastMsgAt.Load(),
 			LastError:     spotErr,
+			MessageCount:  h.spotFrameCount.Load(),
 		},
 	}
 }
 
-func chunkSymbols(syms []string, size int) [][]string {
-	if len(syms) == 0 {
-		return nil
+func buildAllowedSet(syms []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(syms))
+	for _, s := range syms {
+		set[strings.ToUpper(s)] = struct{}{}
 	}
-	var chunks [][]string
-	for i := 0; i < len(syms); i += size {
-		end := i + size
-		if end > len(syms) {
-			end = len(syms)
-		}
-		chunks = append(chunks, syms[i:end])
-	}
-	return chunks
+	return set
 }
 
-func (h *BookTickerHub) setShardErr(marketType string, msg string) {
+func (h *BookTickerHub) setStreamErr(marketType string, msg string) {
 	h.mu.Lock()
 	if marketType == "SPOT" {
 		h.spotLastErr = msg
@@ -185,10 +183,49 @@ func (h *BookTickerHub) setShardErr(marketType string, msg string) {
 	h.mu.Unlock()
 }
 
-func (h *BookTickerHub) runShard(ctx context.Context, marketType, endpoint string, syms []string, shardIdx int) {
-	streams := make([]string, 0, len(syms))
-	for _, s := range syms {
-		streams = append(streams, strings.ToLower(s)+"@bookTicker")
+func (h *BookTickerHub) seedPrices(ctx context.Context, marketType, seedURL string, allowed map[string]struct{}) {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, seedURL, nil)
+	if err != nil {
+		return
+	}
+	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var items []priceSeedItem
+	if err := json.NewDecoder(resp.Body).Decode(&items); err != nil {
+		return
+	}
+	updates := make([]parsedTickerUpdate, 0, len(items))
+	for _, it := range items {
+		sym := strings.ToUpper(it.Symbol)
+		if !isSymbolAllowed(sym, allowed) {
+			continue
+		}
+		px, err := decimal.NewFromString(it.Price)
+		if err != nil || !px.IsPositive() {
+			continue
+		}
+		updates = append(updates, parsedTickerUpdate{symbol: sym, price: px})
+	}
+	if len(updates) == 0 {
+		return
+	}
+	nowMs := time.Now().UTC().UnixMilli()
+	h.applyUpdates(marketType, updates, nowMs, true)
+}
+
+func (h *BookTickerHub) runStream(ctx context.Context, marketType, wsURL string, allowed map[string]struct{}) {
+	mktLabel := "合约"
+	if marketType == "SPOT" {
+		mktLabel = "现货"
 	}
 
 	backoff := time.Second
@@ -197,21 +234,17 @@ func (h *BookTickerHub) runShard(ctx context.Context, marketType, endpoint strin
 		if ctx.Err() != nil {
 			return
 		}
-		wasConfirmed, err := h.dialAndRead(ctx, marketType, endpoint, streams, shardIdx, reconnecting)
+		wasConfirmed, err := h.dialAndRead(ctx, marketType, wsURL, allowed, reconnecting)
 		if ctx.Err() != nil {
 			return
 		}
 		if wasConfirmed {
-			// 本次连接曾稳定在线，重置退避时间为 1 秒实现秒级重连，避免 23h 轮换或偶发 1006 闪断后卡 20 秒
+			// 本次连接曾稳定在线，重置退避为 1 秒实现秒级重连
 			backoff = time.Second
 			reconnecting = true
 		}
-		h.setShardErr(marketType, fmt.Sprintf("%s#%d: %v", marketType, shardIdx, err))
-		mktLabel := "合约"
-		if marketType == "SPOT" {
-			mktLabel = "现货"
-		}
-		h.log.Warn("行情", "", "币安%s行情分片 #%d 连接断开 (%v)，%s 后自动重连", mktLabel, shardIdx, err, backoff)
+		h.setStreamErr(marketType, fmt.Sprintf("%s: %v", marketType, err))
+		h.log.Warn("行情", "", "币安%s全市场行情流断开 (%v)，%s 后自动重连", mktLabel, err, backoff)
 		select {
 		case <-ctx.Done():
 			return
@@ -226,7 +259,7 @@ func (h *BookTickerHub) runShard(ctx context.Context, marketType, endpoint strin
 	}
 }
 
-func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL string, streams []string, shardIdx int, isReconnect bool) (bool, error) {
+func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL string, allowed map[string]struct{}, isReconnect bool) (bool, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -234,21 +267,16 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 	}
 	defer conn.Close()
 
-	// 通过 JSON RPC 帧发送订阅列表，彻底规避 URL 长度限制 (HTTP 414)
-	subReq := map[string]any{
-		"method": "SUBSCRIBE",
-		"params": streams,
-		"id":     1,
-	}
-	if err := conn.WriteJSON(subReq); err != nil {
-		return false, fmt.Errorf("发送行情 SUBSCRIBE 失败: %w", err)
-	}
-
 	// 币安 WS 最长 24 小时，提前在 23 小时主动轮换
 	sCtx, sCancel := context.WithTimeout(ctx, 23*time.Hour)
 	defer sCancel()
 
-	// 仅在收到订阅确认 ACK 或实际 bookTicker 帧后才计入已连接分片，杜绝握手假绿灯
+	mktLabel := "合约"
+	if marketType == "SPOT" {
+		mktLabel = "现货"
+	}
+
+	// 仅在收到首帧有效行情后才置为在线，杜绝握手假绿灯
 	confirmed := false
 	markConfirmed := func() {
 		if confirmed {
@@ -256,25 +284,21 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 		}
 		confirmed = true
 		if marketType == "SPOT" {
-			h.spotConnected.Add(1)
+			h.spotConnected.Store(true)
 		} else {
-			h.futConnected.Add(1)
+			h.futConnected.Store(true)
 		}
-		h.setShardErr(marketType, "")
+		h.setStreamErr(marketType, "")
 		if isReconnect {
-			mktLabel := "合约"
-			if marketType == "SPOT" {
-				mktLabel = "现货"
-			}
-			h.log.Info("行情", "", "币安%s行情分片 #%d 已自动重连恢复", mktLabel, shardIdx)
+			h.log.Info("行情", "", "币安%s全市场行情流已自动重连恢复", mktLabel)
 		}
 	}
 	defer func() {
 		if confirmed {
 			if marketType == "SPOT" {
-				h.spotConnected.Add(-1)
+				h.spotConnected.Store(false)
 			} else {
-				h.futConnected.Add(-1)
+				h.futConnected.Store(false)
 			}
 		}
 	}()
@@ -285,66 +309,89 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 	}()
 
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(miniTickerReadTimeout))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			return confirmed, err
 		}
 		nowMs := time.Now().UTC().UnixMilli()
-		var f combinedStreamFrame
-		if err := json.Unmarshal(data, &f); err != nil {
-			continue
-		}
-		if f.Error != nil {
-			return confirmed, fmt.Errorf("币安行情订阅被拒 code=%d msg=%s", f.Error.Code, f.Error.Msg)
-		}
-		if f.ID == 1 && f.Data.Symbol == "" {
-			// 收到 SUBSCRIBE 成功回执 {"result":null,"id":1}
-			markConfirmed()
-			continue
-		}
-		if f.Data.Symbol == "" {
-			continue
-		}
-		bid, err1 := decimal.NewFromString(f.Data.BidPrice)
-		ask, err2 := decimal.NewFromString(f.Data.AskPrice)
-		if err1 != nil || err2 != nil || !bid.IsPositive() || !ask.IsPositive() {
+		n, err := h.applyMiniTickerFrame(marketType, data, allowed, nowMs)
+		if err != nil {
 			continue
 		}
 		markConfirmed()
-		bidQty, _ := decimal.NewFromString(f.Data.BidQty)
-		askQty, _ := decimal.NewFromString(f.Data.AskQty)
-
-		bt := domain.BookTicker{
-			Symbol:      strings.ToUpper(f.Data.Symbol),
-			MarketType:  marketType,
-			BidPrice:    bid,
-			BidQty:      bidQty,
-			AskPrice:    ask,
-			AskQty:      askQty,
-			UpdatedAtMs: nowMs,
-		}
-		mid := bid.Add(ask).Div(decimal.NewFromInt(2))
 		if marketType == "SPOT" {
 			h.spotLastMsgAt.Store(nowMs)
+			h.spotFrameCount.Add(1)
 		} else {
 			h.futLastMsgAt.Store(nowMs)
+			h.futFrameCount.Add(1)
 		}
+		_ = n
+	}
+}
 
-		h.mu.Lock()
-		m := h.futures
-		if marketType == "SPOT" {
-			m = h.spot
+func isSymbolAllowed(sym string, allowed map[string]struct{}) bool {
+	if len(allowed) > 0 {
+		_, ok := allowed[sym]
+		return ok
+	}
+	return strings.HasSuffix(sym, "USDT")
+}
+
+// applyMiniTickerFrame 在锁外完成整帧 JSON 解析与小数转换，随后仅获取 1 次写锁批量落入内存缓存。
+func (h *BookTickerHub) applyMiniTickerFrame(marketType string, data []byte, allowed map[string]struct{}, nowMs int64) (int, error) {
+	var items []miniTickerItem
+	if err := json.Unmarshal(data, &items); err != nil {
+		return 0, err
+	}
+	updates := make([]parsedTickerUpdate, 0, len(items))
+	for _, it := range items {
+		if it.Symbol == "" || it.Close == "" {
+			continue
 		}
-		b, ok := m[bt.Symbol]
+		sym := strings.ToUpper(it.Symbol)
+		if !isSymbolAllowed(sym, allowed) {
+			continue
+		}
+		px, err := decimal.NewFromString(it.Close)
+		if err != nil || !px.IsPositive() {
+			continue
+		}
+		updates = append(updates, parsedTickerUpdate{symbol: sym, price: px})
+	}
+	if len(updates) > 0 {
+		h.applyUpdates(marketType, updates, nowMs, false)
+	}
+	return len(updates), nil
+}
+
+func (h *BookTickerHub) applyUpdates(marketType string, updates []parsedTickerUpdate, nowMs int64, seedOnly bool) {
+	cutoff := nowMs - 90_000
+
+	h.mu.Lock()
+	m := h.futures
+	if marketType == "SPOT" {
+		m = h.spot
+	}
+	for _, u := range updates {
+		b, ok := m[u.symbol]
 		if !ok {
-			b = &tickerBucket{history: make([]priceSample, 0, 128)}
-			m[bt.Symbol] = b
+			b = &tickerBucket{history: make([]priceSample, 0, 96)}
+			m[u.symbol] = b
+		} else if seedOnly && b.latest.UpdatedAtMs > 0 {
+			// WS 实时流已经写入过更新鲜的价格，预热数据不再覆盖
+			continue
 		}
-		b.latest = bt
-		// 按约 200ms 间隔或首条采样写入历史轨迹，保留 90 秒用于防追涨计算
-		if len(b.history) == 0 || nowMs-b.history[len(b.history)-1].tsMs >= 200 {
-			b.history = append(b.history, priceSample{price: mid, tsMs: nowMs})
-			cutoff := nowMs - 90_000
+		b.latest = domain.BookTicker{
+			Symbol:      u.symbol,
+			MarketType:  marketType,
+			BidPrice:    u.price,
+			AskPrice:    u.price,
+			UpdatedAtMs: nowMs,
+		}
+		if len(b.history) == 0 || nowMs-b.history[len(b.history)-1].tsMs >= 800 {
+			b.history = append(b.history, priceSample{price: u.price, tsMs: nowMs})
 			trimIdx := 0
 			for trimIdx < len(b.history) && b.history[trimIdx].tsMs < cutoff {
 				trimIdx++
@@ -353,26 +400,39 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 				b.history = append(b.history[:0], b.history[trimIdx:]...)
 			}
 		}
-		h.mu.Unlock()
 	}
+	h.mu.Unlock()
 }
 
-// GetFresh 读取内存最新实时盘口，若超过 maxAgeMs 未更新则判定为行情过期。
+// GetFresh 读取内存最新行情。
+// 由于 !miniTicker@arr 仅推送 1 秒内有成交变动的交易对，若该市场全市场流本身保持活跃（未超过 maxAgeMs）
+// 且内存中已有有效价格，则视为价格未变动且数据新鲜；若流本身已断线或超时静音，则判定行情过期。
 func (h *BookTickerHub) GetFresh(marketType, symbol string, maxAgeMs int64) (domain.BookTicker, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	m := h.futures
+	streamLastMsgAt := h.futLastMsgAt.Load()
+	streamConnected := h.futConnected.Load()
 	if marketType == "SPOT" {
 		m = h.spot
+		streamLastMsgAt = h.spotLastMsgAt.Load()
+		streamConnected = h.spotConnected.Load()
 	}
 	b, ok := m[strings.ToUpper(symbol)]
-	if !ok {
+	if !ok || !b.latest.AskPrice.IsPositive() {
 		return domain.BookTicker{}, false
 	}
-	if maxAgeMs > 0 && time.Now().UTC().UnixMilli()-b.latest.UpdatedAtMs > maxAgeMs {
-		return b.latest, false
+	if maxAgeMs <= 0 {
+		return b.latest, true
 	}
-	return b.latest, true
+	nowMs := time.Now().UTC().UnixMilli()
+	if nowMs-b.latest.UpdatedAtMs <= maxAgeMs {
+		return b.latest, true
+	}
+	if streamConnected && streamLastMsgAt > 0 && nowMs-streamLastMsgAt <= maxAgeMs {
+		return b.latest, true
+	}
+	return b.latest, false
 }
 
 // GetPriceAgo 获取 windowSec 秒前的参考价格（用于防追涨追跌计算）。
