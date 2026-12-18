@@ -73,6 +73,7 @@ func TestUpbitNeedsDetailFetch(t *testing.T) {
 		want  bool
 	}{
 		{"낫코인(NOT), 이온(AEON), 쿠키다오(COOKIE) 신규 거래지원 안내", true},
+		{"코인A(AAA), 코인B(BBB) 신규 거래지원 안내 (KRW, BTC, USDT 마켓)", true},
 		{"오르카(ORCA) 신규 거래지원 안내 (KRW, BTC, USDT 마켓)", false},
 		{"에이셔(ATH) KRW 마켓 추가 안내", false},
 		{"디지털 자산 입출금 일시 중단 안내", false},

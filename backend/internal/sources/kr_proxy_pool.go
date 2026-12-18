@@ -107,6 +107,7 @@ type ProxyNode struct {
 
 // KRProxyPool 供 Upbit 官方 REST 与 Bithumb 官方 REST 共享的多 IP 错峰轮询代理池。
 type KRProxyPool struct {
+	mu         sync.Mutex
 	nodes      []*ProxyNode
 	bithumbIdx atomic.Uint64
 }
@@ -151,11 +152,14 @@ func (p *KRProxyPool) Close() {
 }
 
 // PickForUpbit 挑选距离上次请求 Upbit 最久且未处于冷却期的节点（实现严格单 IP 最小间隔 + 详情换 IP 接力）。
-// 当 excludeIdx > 0 且池中节点数 > 1 时，优先避开刚查完列表的节点。
+// 使用池级互斥锁保证并发轮询与详情接力绝不撞车选中同一节点。
 func (p *KRProxyPool) PickForUpbit(excludeIdx int, minInterval time.Duration) (*ProxyNode, time.Duration) {
 	if p == nil || len(p.nodes) == 0 {
 		return nil, 0
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	now := time.Now()
 	var best *ProxyNode
 	var bestLast time.Time
@@ -201,7 +205,7 @@ func (p *KRProxyPool) PickForUpbit(excludeIdx int, minInterval time.Duration) (*
 	return best, 0
 }
 
-// RecordUpbitResult 记录单次 Upbit 请求结果，并在 429/403 时自动冷却该节点。
+// RecordUpbitResult 记录单次 Upbit 请求结果，并在 429/403 时自动冷却该节点（429 冷却 8s，403 冷却 60s）。
 func (p *KRProxyPool) RecordUpbitResult(n *ProxyNode, statusCode int, err error) (count429 int64, count403 int64) {
 	if n == nil {
 		return 0, 0
@@ -215,7 +219,7 @@ func (p *KRProxyPool) RecordUpbitResult(n *ProxyNode, statusCode int, err error)
 	case statusCode == http.StatusTooManyRequests:
 		c := n.upbit429.Add(1)
 		n.mu.Lock()
-		n.upbitCooldownUntil = now.Add(15 * time.Second)
+		n.upbitCooldownUntil = now.Add(8 * time.Second)
 		n.mu.Unlock()
 		return c, n.upbit403.Load()
 	case statusCode == http.StatusForbidden:
@@ -252,7 +256,7 @@ func (p *KRProxyPool) PickForBithumb() *ProxyNode {
 	return p.nodes[start]
 }
 
-// RecordBithumbResult 记录单次 Bithumb 请求结果并在 429 时冷却 10 秒。
+// RecordBithumbResult 记录单次 Bithumb 请求结果并在 429 时冷却 5 秒。
 func (p *KRProxyPool) RecordBithumbResult(n *ProxyNode, statusCode int, err error) int64 {
 	if n == nil {
 		return 0
@@ -264,7 +268,7 @@ func (p *KRProxyPool) RecordBithumbResult(n *ProxyNode, statusCode int, err erro
 	if statusCode == http.StatusTooManyRequests {
 		c := n.bithumb429.Add(1)
 		n.mu.Lock()
-		n.bithumbCooldownUntil = time.Now().Add(10 * time.Second)
+		n.bithumbCooldownUntil = time.Now().Add(5 * time.Second)
 		n.mu.Unlock()
 		return c
 	}

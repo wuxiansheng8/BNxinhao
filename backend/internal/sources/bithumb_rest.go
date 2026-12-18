@@ -31,13 +31,15 @@ type BithumbREST struct {
 	log          *logger.Logger
 	directClient *http.Client
 
-	mu        sync.RWMutex
-	connected bool
-	latencyMs int64
-	lastMsgAt int64
-	lastErr   string
-	msgCount  atomic.Int64
-	seen      map[string]int64
+	mu         sync.RWMutex
+	connected  bool
+	warmedUp   bool
+	consecFail int
+	latencyMs  int64
+	lastMsgAt  int64
+	lastErr    string
+	msgCount   atomic.Int64
+	seen       map[string]int64
 }
 
 func NewBithumbREST(enabled bool, pool *KRProxyPool, log *logger.Logger) *BithumbREST {
@@ -93,13 +95,18 @@ func (b *BithumbREST) Start(ctx context.Context, out chan<- domain.RawMessage) e
 		return nil
 	}
 	interval := b.effectiveInterval()
-	b.poll(ctx, out, true)
+	b.poll(ctx, out)
 	if b.pool.Len() > 0 {
 		b.log.Info("公告", "", "Bithumb 官方公告 REST 轮询已启动（共享代理池 %d 节点，轮询间隔 %.2fs）", b.pool.Len(), interval.Seconds())
 	} else {
 		b.log.Info("公告", "", "Bithumb 官方公告 REST 轮询已启动（直连模式，轮询间隔 %.2fs）", interval.Seconds())
 	}
 
+	concurrency := b.pool.Len()
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	sem := make(chan struct{}, concurrency)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -107,12 +114,35 @@ func (b *BithumbREST) Start(ctx context.Context, out chan<- domain.RawMessage) e
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			b.poll(ctx, out, false)
+			select {
+			case sem <- struct{}{}:
+				go func() {
+					defer func() { <-sem }()
+					b.poll(ctx, out)
+				}()
+			default:
+			}
 		}
 	}
 }
 
-func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, warmup bool) {
+func (b *BithumbREST) markFailure(errMsg string) {
+	b.mu.Lock()
+	b.consecFail++
+	b.lastErr = errMsg
+	failThreshold := 3
+	if n := b.pool.Len(); n > 0 && n < failThreshold {
+		failThreshold = n
+	} else if b.pool.Len() == 0 {
+		failThreshold = 1
+	}
+	if b.consecFail >= failThreshold {
+		b.connected = false
+	}
+	b.mu.Unlock()
+}
+
+func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage) {
 	var node *ProxyNode
 	client := b.directClient
 	if b.pool.Len() > 0 {
@@ -138,10 +168,7 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, wa
 		if node != nil {
 			b.pool.RecordBithumbResult(node, 0, err)
 		}
-		b.mu.Lock()
-		b.connected = false
-		b.lastErr = err.Error()
-		b.mu.Unlock()
+		b.markFailure(err.Error())
 		return
 	}
 	defer resp.Body.Close()
@@ -151,15 +178,12 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, wa
 		if node != nil {
 			c429 := b.pool.RecordBithumbResult(node, resp.StatusCode, err)
 			if resp.StatusCode == http.StatusTooManyRequests {
-				b.log.Warn("公告", "", "Bithumb 代理 #%d (%s) 触发 429 限流（累计 429: %d 次），冷却 10s", node.Index, node.Host, c429)
+				b.log.Warn("公告", "", "Bithumb 代理 #%d (%s) 触发 429 限流（累计 429: %d 次），冷却 5s", node.Index, node.Host, c429)
 			}
 		} else if resp.StatusCode == http.StatusTooManyRequests {
 			b.log.Warn("公告", "", "Bithumb 直连触发 429 限流")
 		}
-		b.mu.Lock()
-		b.connected = false
-		b.lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		b.mu.Unlock()
+		b.markFailure(fmt.Sprintf("HTTP %d", resp.StatusCode))
 		return
 	}
 
@@ -172,7 +196,10 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, wa
 	}
 
 	b.mu.Lock()
+	isWarmup := !b.warmedUp
+	b.warmedUp = true
 	b.connected = true
+	b.consecFail = 0
 	b.latencyMs = rtt
 	b.lastErr = ""
 	b.mu.Unlock()
@@ -200,7 +227,7 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, wa
 			b.seen[key] = nowUnix
 		}
 		b.mu.Unlock()
-		if exists || warmup {
+		if exists || isWarmup {
 			continue
 		}
 

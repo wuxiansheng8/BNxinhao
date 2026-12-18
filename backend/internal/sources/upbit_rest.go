@@ -56,13 +56,15 @@ type UpbitREST struct {
 	perIPIntervalSec float64
 	log              *logger.Logger
 
-	mu        sync.RWMutex
-	connected bool
-	latencyMs int64
-	lastMsgAt int64
-	lastErr   string
-	msgCount  atomic.Int64
-	seen      map[int64]int64
+	mu         sync.RWMutex
+	connected  bool
+	warmedUp   bool
+	consecFail int
+	latencyMs  int64
+	lastMsgAt  int64
+	lastErr    string
+	msgCount   atomic.Int64
+	seen       map[int64]int64
 }
 
 func NewUpbitREST(enabled bool, pool *KRProxyPool, perIPIntervalSec float64, log *logger.Logger) *UpbitREST {
@@ -134,10 +136,19 @@ func (u *UpbitREST) Start(ctx context.Context, out chan<- domain.RawMessage) err
 	}
 
 	eff := u.effectiveInterval()
-	u.poll(ctx, out, true)
+	// 启动预热：尝试至多 N 个代理直至首帧 200 成功，杜绝首个节点失败导致后续把旧公告当新消息重放
+	for i := 0; i < u.pool.Len(); i++ {
+		if u.poll(ctx, out) {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
 	u.log.Info("公告", "", "Upbit 官方 REST 已启动：代理池 %d 个节点，单 IP 间隔 %.1fs，合计轮询间隔 %.2fs",
 		u.pool.Len(), u.perIPIntervalSec, eff.Seconds())
 
+	sem := make(chan struct{}, u.pool.Len())
 	ticker := time.NewTicker(eff)
 	defer ticker.Stop()
 	for {
@@ -145,27 +156,54 @@ func (u *UpbitREST) Start(ctx context.Context, out chan<- domain.RawMessage) err
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			u.poll(ctx, out, false)
+			// 非阻塞派发，防止单个代理 4s 超时卡死其余正常节点的轮询节拍
+			select {
+			case sem <- struct{}{}:
+				go func() {
+					defer func() { <-sem }()
+					u.poll(ctx, out)
+				}()
+			default:
+			}
 		}
 	}
 }
 
-func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage, warmup bool) {
+func (u *UpbitREST) markFailure(errMsg string) {
+	u.mu.Lock()
+	u.consecFail++
+	u.lastErr = errMsg
+	failThreshold := 3
+	if n := u.pool.Len(); n > 0 && n < failThreshold {
+		failThreshold = n
+	}
+	if u.consecFail >= failThreshold {
+		u.connected = false
+	}
+	u.mu.Unlock()
+}
+
+func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage) bool {
 	minInterval := time.Duration(u.perIPIntervalSec * float64(time.Second))
 	node, waitDur := u.pool.PickForUpbit(0, minInterval)
-	if node == nil {
-		// 所有节点尚在单 IP 最小间隔或 429/403 冷却期内，跳过本拍不越界
-		if waitDur > 0 && warmup {
-			return
+	// 若仅因定时器 1~250ms 抖动提前到达，短等对齐后再取，避免白白跳过整拍
+	if node == nil && waitDur > 0 && waitDur <= 250*time.Millisecond {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(waitDur):
 		}
-		return
+		node, _ = u.pool.PickForUpbit(0, minInterval)
+	}
+	if node == nil {
+		return false
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, upbitListURL, nil)
 	if err != nil {
-		return
+		return false
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Mozilla/5.0")
@@ -175,25 +213,23 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage, warm
 	rtt := time.Since(t0).Milliseconds()
 	if err != nil {
 		u.pool.RecordUpbitResult(node, 0, err)
-		u.mu.Lock()
-		u.connected = false
-		u.lastErr = fmt.Sprintf("代理#%d(%s): %v", node.Index, node.Host, err)
-		u.mu.Unlock()
-		return
+		u.markFailure(fmt.Sprintf("代理#%d(%s): %v", node.Index, node.Host, err))
+		return false
 	}
 	defer resp.Body.Close()
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	if readErr != nil {
 		u.pool.RecordUpbitResult(node, resp.StatusCode, readErr)
-		return
+		u.markFailure(fmt.Sprintf("代理#%d(%s) 读取失败", node.Index, node.Host))
+		return false
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		c429, c403 := u.pool.RecordUpbitResult(node, resp.StatusCode, nil)
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests:
-			u.log.Warn("公告", "", "Upbit 代理 #%d (%s) 触发 429 限流（累计 429: %d 次，单 IP 间隔 %.1fs），该节点冷却 15s",
+			u.log.Warn("公告", "", "Upbit 代理 #%d (%s) 触发 429 限流（累计 429: %d 次，单 IP 间隔 %.1fs），该节点冷却 8s",
 				node.Index, node.Host, c429, u.perIPIntervalSec)
 		case http.StatusForbidden:
 			u.log.Warn("公告", "", "Upbit 代理 #%d (%s) 返回 403 被盾拦截（累计 403: %d 次），该节点冷却 60s",
@@ -201,21 +237,23 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage, warm
 		default:
 			u.log.Warn("公告", "", "Upbit 代理 #%d (%s) 列表请求异常: HTTP %d", node.Index, node.Host, resp.StatusCode)
 		}
-		u.mu.Lock()
-		u.lastErr = fmt.Sprintf("代理#%d(%s) HTTP %d", node.Index, node.Host, resp.StatusCode)
-		u.mu.Unlock()
-		return
+		u.markFailure(fmt.Sprintf("代理#%d(%s) HTTP %d", node.Index, node.Host, resp.StatusCode))
+		return false
 	}
 
 	var parsed upbitListResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil || !parsed.Success {
 		u.pool.RecordUpbitResult(node, resp.StatusCode, fmt.Errorf("bad json"))
-		return
+		u.markFailure(fmt.Sprintf("代理#%d(%s) JSON 格式异常", node.Index, node.Host))
+		return false
 	}
 	u.pool.RecordUpbitResult(node, http.StatusOK, nil)
 
 	u.mu.Lock()
+	isWarmup := !u.warmedUp
+	u.warmedUp = true
 	u.connected = true
+	u.consecFail = 0
 	u.latencyMs = rtt
 	u.lastErr = ""
 	u.mu.Unlock()
@@ -241,7 +279,7 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage, warm
 			u.seen[it.ID] = nowUnix
 		}
 		u.mu.Unlock()
-		if exists || warmup {
+		if exists || isWarmup {
 			continue
 		}
 
@@ -287,12 +325,15 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage, warm
 			ReceivedAt:      now,
 		}:
 		case <-ctx.Done():
-			return
+			return true
 		}
 	}
+	return true
 }
 
-// upbitNeedsDetailFetch 判断 Upbit 公告标题是否缺少市场信息（如多币种上新），需要接力拉取正文表格。
+var reUpbitAssetParen = regexp.MustCompile(`\([A-Z0-9]{2,15}\)`)
+
+// upbitNeedsDetailFetch 判断 Upbit 公告标题是否缺少市场信息或属于多币种合发上新，需要接力拉取官方正文表格。
 func upbitNeedsDetailFetch(title string) bool {
 	lower := strings.ToLower(title)
 	isListing := strings.Contains(title, "신규 거래지원") ||
@@ -303,7 +344,11 @@ func upbitNeedsDetailFetch(title string) bool {
 	if !isListing {
 		return false
 	}
-	// 如果标题已明确包含市场标签（例如單币种 "(KRW, BTC, USDT 마켓)"），无需多等 40ms 拉正文，直接 0 延迟触发
+	// 多币种合发上新（标题中出现 >=2 个 (TICKER)）一律拉取官方正文表格，确保每个币独立对应各自支持市场
+	if len(reUpbitAssetParen.FindAllString(title, -1)) >= 2 {
+		return true
+	}
+	// 单币种若标题已明确包含市场标签（例如 "(KRW, BTC, USDT 마켓)"），无需多等 40ms 拉正文，直接 0 延迟触发
 	return !reUpbitTitleHasMarket.MatchString(title)
 }
 
