@@ -191,32 +191,46 @@ func (h *BookTickerHub) runShard(ctx context.Context, marketType, endpoint strin
 		streams = append(streams, strings.ToLower(s)+"@bookTicker")
 	}
 
-	backoff := 2 * time.Second
+	backoff := time.Second
+	reconnecting := false
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := h.dialAndRead(ctx, marketType, endpoint, streams)
+		wasConfirmed, err := h.dialAndRead(ctx, marketType, endpoint, streams, shardIdx, reconnecting)
 		if ctx.Err() != nil {
 			return
 		}
+		if wasConfirmed {
+			// 本次连接曾稳定在线，重置退避时间为 1 秒实现秒级重连，避免 23h 轮换或偶发 1006 闪断后卡 20 秒
+			backoff = time.Second
+			reconnecting = true
+		}
 		h.setShardErr(marketType, fmt.Sprintf("%s#%d: %v", marketType, shardIdx, err))
+		mktLabel := "合约"
+		if marketType == "SPOT" {
+			mktLabel = "现货"
+		}
+		h.log.Warn("行情", "", "币安%s行情分片 #%d 连接断开 (%v)，%s 后自动重连", mktLabel, shardIdx, err, backoff)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
-		if backoff < 20*time.Second {
+		if backoff < 15*time.Second {
 			backoff *= 2
+			if backoff > 15*time.Second {
+				backoff = 15 * time.Second
+			}
 		}
 	}
 }
 
-func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL string, streams []string) error {
+func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL string, streams []string, shardIdx int, isReconnect bool) (bool, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer conn.Close()
 
@@ -227,7 +241,7 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 		"id":     1,
 	}
 	if err := conn.WriteJSON(subReq); err != nil {
-		return fmt.Errorf("发送行情 SUBSCRIBE 失败: %w", err)
+		return false, fmt.Errorf("发送行情 SUBSCRIBE 失败: %w", err)
 	}
 
 	// 币安 WS 最长 24 小时，提前在 23 小时主动轮换
@@ -247,6 +261,13 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 			h.futConnected.Add(1)
 		}
 		h.setShardErr(marketType, "")
+		if isReconnect {
+			mktLabel := "合约"
+			if marketType == "SPOT" {
+				mktLabel = "现货"
+			}
+			h.log.Info("行情", "", "币安%s行情分片 #%d 已自动重连恢复", mktLabel, shardIdx)
+		}
 	}
 	defer func() {
 		if confirmed {
@@ -266,7 +287,7 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			return err
+			return confirmed, err
 		}
 		nowMs := time.Now().UTC().UnixMilli()
 		var f combinedStreamFrame
@@ -274,7 +295,7 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 			continue
 		}
 		if f.Error != nil {
-			return fmt.Errorf("币安行情订阅被拒 code=%d msg=%s", f.Error.Code, f.Error.Msg)
+			return confirmed, fmt.Errorf("币安行情订阅被拒 code=%d msg=%s", f.Error.Code, f.Error.Msg)
 		}
 		if f.ID == 1 && f.Data.Symbol == "" {
 			// 收到 SUBSCRIBE 成功回执 {"result":null,"id":1}
