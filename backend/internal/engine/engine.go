@@ -114,7 +114,7 @@ type Engine struct {
 
 	srcMu            sync.Mutex
 	activeSourcesSig string
-	upbitProxyURL    string
+	krProxyPool      *sources.KRProxyPool
 
 	posMu          sync.RWMutex
 	openPos        map[string]*domain.Position           // key: positionID (仅在 posMu 锁内读写)
@@ -281,9 +281,11 @@ func (e *Engine) recoverPanic(name string) {
 }
 
 func (e *Engine) registerAllSecrets(creds domain.APICredentials) {
-	secrets := make([]string, 0, len(creds.BinanceAccounts)+2)
-	if creds.UpbitProxyURL != "" {
-		secrets = append(secrets, creds.UpbitProxyURL)
+	secrets := make([]string, 0, len(creds.BinanceAccounts)+len(creds.KRProxyPool)+2)
+	for _, p := range creds.KRProxyPool {
+		if strings.TrimSpace(p) != "" {
+			secrets = append(secrets, p)
+		}
 	}
 	if creds.BinanceAPISecret != "" {
 		secrets = append(secrets, creds.BinanceAPISecret)
@@ -412,27 +414,31 @@ func pickAnnouncementBinanceAccount(accounts []domain.BinanceAccount) (keyType, 
 
 func (e *Engine) startSourcesIfChanged(ctx context.Context, creds domain.APICredentials) {
 	kt, ak, as := pickAnnouncementBinanceAccount(creds.BinanceAccounts)
-	sig := fmt.Sprintf("%v|%v|%v|%v|%s|%s|%s",
-		creds.EnableEqnWS, creds.EnableEqnREST, creds.EnableBinanceNotice,
-		creds.EnableBithumbNotice, kt, ak, as)
+	sig := fmt.Sprintf("%v|%v|%v|%.2f|%s|%s|%s|%s",
+		creds.EnableBinanceNotice, creds.EnableUpbitNotice, creds.EnableBithumbNotice,
+		creds.UpbitPerIPInterval, strings.Join(creds.KRProxyPool, "\n"), kt, ak, as)
 
 	e.srcMu.Lock()
-	e.upbitProxyURL = strings.TrimSpace(creds.UpbitProxyURL)
 	if e.activeSourcesSig == sig {
 		e.srcMu.Unlock()
 		return
 	}
 	e.activeSourcesSig = sig
+	oldPool := e.krProxyPool
+	newPool := sources.NewKRProxyPool(creds.KRProxyPool, 4*time.Second)
+	e.krProxyPool = newPool
 	e.srcMu.Unlock()
 
 	srcs := []domain.SignalSource{
-		sources.NewEqnWS(creds.EnableEqnWS, e.log),
-		sources.NewEqnREST(creds.EnableEqnREST, e.log),
 		sources.NewBinanceAnnouncementWS(creds.EnableBinanceNotice, kt, ak, as, e.log),
-		sources.NewBithumbREST(creds.EnableBithumbNotice, e.log),
+		sources.NewUpbitREST(creds.EnableUpbitNotice, newPool, creds.UpbitPerIPInterval, e.log),
+		sources.NewBithumbREST(creds.EnableBithumbNotice, newPool, e.log),
 	}
 	e.registry.ReplaceAll(srcs)
 	e.registry.Start(ctx, e.rawCh)
+	if oldPool != nil {
+		oldPool.Close()
+	}
 }
 
 // ApplyNewCredentials 热更新多账户 API 密钥与信号源，仅重启发生变化的账户连接。
@@ -722,21 +728,6 @@ func (e *Engine) consumeSignalsLoop(ctx context.Context) {
 	}
 }
 
-func (e *Engine) getUpbitProxyURL() string {
-	e.srcMu.Lock()
-	defer e.srcMu.Unlock()
-	return e.upbitProxyURL
-}
-
-func needsUpbitBodyEnrichment(events []domain.NormalizedEvent) bool {
-	for _, ev := range events {
-		if ev.Venue == "UPBIT" && ev.EventType == domain.EventListing && !ev.MarketComplete {
-			return true
-		}
-	}
-	return false
-}
-
 func (e *Engine) handleRawMessage(ctx context.Context, raw domain.RawMessage) {
 	traceID := uuid.NewString()[:8]
 	t1Mono := raw.ReceivedAt
@@ -749,21 +740,6 @@ func (e *Engine) handleRawMessage(ctx context.Context, raw domain.RawMessage) {
 	e.log.Info("公告", traceID, "收到 [%s] 消息：%s", raw.Source, raw.Title)
 
 	events := parser.Normalize(raw)
-	// 按需补拉 Upbit 官方正文表格：平时 0 请求防 429，仅在 Upbit 上新标题不含市场且已配置代理时发 1 次请求
-	if len(events) > 0 && needsUpbitBodyEnrichment(events) {
-		if proxyURL := e.getUpbitProxyURL(); proxyURL != "" {
-			fetchCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			body, nid, ms, err := sources.FetchUpbitNoticeBody(fetchCtx, proxyURL, raw.URL)
-			cancel()
-			if err != nil {
-				e.log.Warn("公告", traceID, "Upbit 按需拉取官方正文(id=%s)失败 (%dms): %v", nid, ms, err)
-			} else {
-				raw.Body = strings.TrimSpace(raw.Body + "\n" + body)
-				events = parser.Normalize(raw)
-				e.log.Info("公告", traceID, "Upbit 按需拉取官方正文(id=%s)成功 (%dms)，已按官方表格重新拆出 %d 个币种市场", nid, ms, len(events))
-			}
-		}
-	}
 	if len(events) == 0 {
 		e.store.InsertAnnouncementAsync(domain.AnnouncementRecord{
 			SourceMsgID: raw.SourceMessageID, EventUID: "UNPARSED:" + traceID,

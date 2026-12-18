@@ -454,9 +454,10 @@ func (s *Store) seedDefaults(cfg *config.Config) error {
 	if _, ok := s.getRawSetting("api_credentials"); !ok {
 		defCreds := domain.APICredentials{
 			BinanceAccounts:     []domain.BinanceAccount{},
-			EnableEqnWS:         true,
-			EnableEqnREST:       true,
+			KRProxyPool:         []string{},
+			UpbitPerIPInterval:  6.3,
 			EnableBinanceNotice: true,
+			EnableUpbitNotice:   true,
 			EnableBithumbNotice: true,
 		}
 		_ = s.SaveAPICredentials(defCreds)
@@ -533,8 +534,19 @@ func (s *Store) SaveAPICredentials(c domain.APICredentials) error {
 	c.BinanceAPIKey = ""
 	c.BinanceAPISecret = ""
 
-	if c.UpbitProxyURL, err = config.EncryptSecret(s.masterKey, c.UpbitProxyURL); err != nil {
-		return err
+	// 深拷贝并逐条加密韩所代理池
+	clonedProxies := make([]string, len(c.KRProxyPool))
+	for i, p := range c.KRProxyPool {
+		enc, encErr := config.EncryptSecret(s.masterKey, p)
+		if encErr != nil {
+			return encErr
+		}
+		clonedProxies[i] = enc
+	}
+	c.KRProxyPool = clonedProxies
+	c.UpbitProxyURL = ""
+	if c.UpbitPerIPInterval <= 0 {
+		c.UpbitPerIPInterval = 6.3
 	}
 	b, _ := json.Marshal(c)
 	return s.setRawSetting("api_credentials", string(b))
@@ -543,8 +555,13 @@ func (s *Store) SaveAPICredentials(c domain.APICredentials) error {
 func (s *Store) GetAPICredentials() (domain.APICredentials, error) {
 	var c domain.APICredentials
 	c.BinanceAccounts = []domain.BinanceAccount{}
+	c.KRProxyPool = []string{}
 	raw, ok := s.getRawSetting("api_credentials")
 	if !ok {
+		c.UpbitPerIPInterval = 6.3
+		c.EnableBinanceNotice = true
+		c.EnableUpbitNotice = true
+		c.EnableBithumbNotice = true
 		return c, nil
 	}
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
@@ -556,6 +573,19 @@ func (s *Store) GetAPICredentials() (domain.APICredentials, error) {
 	}
 	if c.UpbitProxyURL, err = config.DecryptSecret(s.masterKey, c.UpbitProxyURL); err != nil {
 		return c, err
+	}
+	for i := range c.KRProxyPool {
+		if c.KRProxyPool[i], err = config.DecryptSecret(s.masterKey, c.KRProxyPool[i]); err != nil {
+			return c, err
+		}
+	}
+	// 无缝兼容旧单代理配置：自动迁移至韩所代理池并默认开启 Upbit 官方 REST
+	if len(c.KRProxyPool) == 0 && strings.TrimSpace(c.UpbitProxyURL) != "" {
+		c.KRProxyPool = []string{strings.TrimSpace(c.UpbitProxyURL)}
+		c.EnableUpbitNotice = true
+	}
+	if c.UpbitPerIPInterval <= 0 {
+		c.UpbitPerIPInterval = 6.3
 	}
 	for i := range c.BinanceAccounts {
 		if c.BinanceAccounts[i].APISecret, err = config.DecryptSecret(s.masterKey, c.BinanceAccounts[i].APISecret); err != nil {

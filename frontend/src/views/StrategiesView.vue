@@ -106,15 +106,14 @@
             <el-form-item label="允许状态">
               <el-checkbox-group v-model="editing.trigger.allowed_event_status">
                 <el-checkbox value="CREATED">CREATED (官方新公告)</el-checkbox>
-                <el-checkbox value="FIRST_SEEN">FIRST_SEEN (EQN/Bithumb首见)</el-checkbox>
+                <el-checkbox value="FIRST_SEEN">FIRST_SEEN (Bithumb首见)</el-checkbox>
               </el-checkbox-group>
             </el-form-item>
             <el-form-item label="允许消息源(空=全部)">
               <el-checkbox-group v-model="editing.trigger.allowed_sources">
                 <el-checkbox value="binance_ws">币安公告 WS</el-checkbox>
-                <el-checkbox value="bithumb_rest">Bithumb REST</el-checkbox>
-                <el-checkbox value="eqn_ws">EQN WS</el-checkbox>
-                <el-checkbox value="eqn_rest">EQN REST</el-checkbox>
+                <el-checkbox value="upbit_rest">Upbit 官方 REST</el-checkbox>
+                <el-checkbox value="bithumb_rest">Bithumb 官方 REST</el-checkbox>
               </el-checkbox-group>
             </el-form-item>
             <el-form-item label="公告过期拦截(秒)">

@@ -86,36 +86,90 @@
 
         <el-divider />
 
-        <div style="font-weight: 700; font-size: 14px; margin-bottom: 12px">📡 全局信号源开关与可选韩所凭证（所有账户共享）</div>
-        <el-form label-width="155px" style="max-width: 680px">
+        <div style="font-weight: 700; font-size: 14px; margin-bottom: 12px">📡 官方直连信号源与韩所多 IP 代理池（所有账户共享）</div>
+        <el-form label-width="160px" style="max-width: 820px">
           <el-form-item label="启用信号源开关">
-            <div style="display: flex; flex-wrap: wrap; gap: 14px">
-              <el-checkbox v-model="apiForm.enable_eqn_ws">EQN 主频道 WS</el-checkbox>
-              <el-checkbox v-model="apiForm.enable_eqn_rest">EQN REST (币安/韩所)</el-checkbox>
+            <div style="display: flex; flex-wrap: wrap; gap: 16px">
               <el-checkbox v-model="apiForm.enable_binance_notice">币安官方公告 WS</el-checkbox>
+              <el-checkbox v-model="apiForm.enable_upbit_notice">Upbit 官方 REST</el-checkbox>
               <el-checkbox v-model="apiForm.enable_bithumb_notice">Bithumb 官方 REST</el-checkbox>
             </div>
           </el-form-item>
 
-          <el-form-item label="Upbit 正文代理">
-            <div style="display: flex; gap: 8px; width: 100%">
-              <el-input
-                v-model="apiForm.upbit_proxy_url"
-                type="password"
-                show-password
-                :placeholder="apiMask.upbit_has_proxy ? '已加密保存（留空保持不变）' : '可选：http://账号:密码@IP:端口（仅多币无市场标题时按需拉1次官方表格）'"
-                style="flex: 1"
+          <el-form-item label="Upbit 单 IP 间隔(秒)">
+            <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+              <el-input-number
+                v-model="apiForm.upbit_per_ip_interval_sec"
+                :min="1"
+                :max="60"
+                :step="0.1"
+                :precision="1"
+                style="width: 145px"
               />
-              <el-button :loading="testingUpbitProxy" @click="testUpbitProxy">测试连通性</el-button>
-              <el-button v-if="apiMask.upbit_has_proxy" type="danger" plain @click="clearUpbitProxy">清空</el-button>
+              <span class="text-muted" style="font-size: 12px">
+                推荐 6.3~6.5s（防 429，可手动下压至 6.1s 观察日志）
+                <template v-if="effectivePoolCount > 0">
+                  · 当前 {{ effectivePoolCount }} 个 IP，预计合计每 <b>{{ (apiForm.upbit_per_ip_interval_sec / effectivePoolCount).toFixed(2) }}s</b> 轮询 1 次
+                </template>
+              </span>
             </div>
-            <div class="text-muted" style="font-size: 12px; margin-top: 4px; line-height: 1.5">
-              平时 0 请求防 429，仅在 EQN 推送 Upbit 多币上新且标题未写市场时按需拉 1 次官方正文表格；完全不影响币安 1ms 直连。
+          </el-form-item>
+
+          <el-form-item label="韩所代理池 (多行)">
+            <div style="width: 100%">
+              <el-input
+                v-model="apiForm.kr_proxy_pool_text"
+                type="textarea"
+                :rows="5"
+                :placeholder="apiMask.kr_proxy_pool_count > 0
+                  ? `已加密保存 ${apiMask.kr_proxy_pool_count} 个代理节点（留空保存将保持不变；粘贴新列表将覆盖保存）\n每行一条：http://账号:密码@IP:端口 或 socks5://账号:密码@IP:端口`
+                  : '每行一条代理，支持 http:// 或 socks5://（可带 #备注），Upbit 与 Bithumb 自动错峰共享：\nhttp://user:pass@1.2.3.4:8080\nsocks5://user:pass@5.6.7.8:1080'"
+              />
+              <div v-if="apiMask.kr_proxy_pool_count > 0" class="text-muted" style="font-size: 12px; margin-top: 6px; line-height: 1.6">
+                已保存节点（{{ apiMask.kr_proxy_pool_count }} 个）：
+                <span v-for="(m, idx) in (apiMask.kr_proxy_pool_masked || [])" :key="idx" style="margin-right: 10px; font-family: monospace">
+                  #{{ idx + 1 }} {{ m }}
+                </span>
+              </div>
+              <div class="text-muted" style="font-size: 12px; margin-top: 4px; line-height: 1.5">
+                Upbit 列表发现无市场标题的多币上新时，自动换下一个空闲 IP 接力秒拉官方正文表格；触发 429 会在《日志》告警并自动冷却该节点。
+              </div>
             </div>
           </el-form-item>
 
           <el-form-item>
-            <el-button type="primary" :loading="savingAPI" @click="saveSourcesAndUpbit">保存信号源配置</el-button>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap">
+              <el-button type="primary" :loading="savingAPI" @click="saveSourcesAndProxyPool">保存信号源与代理池</el-button>
+              <el-button :loading="testingProxyPool" @click="testProxyPool">一键检测代理池 (出口IP / Upbit / Bithumb)</el-button>
+              <el-button v-if="apiMask.kr_proxy_pool_count > 0" type="danger" plain @click="clearProxyPool">清空代理池</el-button>
+            </div>
+          </el-form-item>
+
+          <el-form-item v-if="proxyTestResults.length > 0" label="代理池检测结果">
+            <el-table :data="proxyTestResults" size="small" border style="width: 100%">
+              <el-table-column prop="index" label="#" width="46" align="center" />
+              <el-table-column prop="masked" label="代理节点" min-width="180" show-overflow-tooltip />
+              <el-table-column label="出口 IP" width="145">
+                <template #default="{ row }">
+                  <span v-if="row.exit_ip" style="font-family: monospace; font-weight: 600">{{ row.exit_ip }}</span>
+                  <el-tag v-else size="small" type="danger">探测失败</el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="Upbit 检测" min-width="155">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="row.upbit_ok ? 'success' : 'danger'">
+                    {{ row.upbit_msg }}<template v-if="row.upbit_latency_ms > 0"> · {{ row.upbit_latency_ms }}ms</template>
+                  </el-tag>
+                </template>
+              </el-table-column>
+              <el-table-column label="Bithumb 检测" min-width="155">
+                <template #default="{ row }">
+                  <el-tag size="small" :type="row.bithumb_ok ? 'success' : 'danger'">
+                    {{ row.bithumb_msg }}<template v-if="row.bithumb_latency_ms > 0"> · {{ row.bithumb_latency_ms }}ms</template>
+                  </el-tag>
+                </template>
+              </el-table-column>
+            </el-table>
           </el-form-item>
         </el-form>
       </el-tab-pane>
@@ -313,7 +367,6 @@ import { useDashboardStore, type BinanceAccountStatus } from '@/stores/dashboard
 const store = useDashboardStore()
 const activeTab = ref('api')
 const savingAPI = ref(false)
-const testingUpbitProxy = ref(false)
 
 const binanceAccounts = ref<BinanceAccountStatus[]>([])
 const accDialogVisible = ref(false)
@@ -332,12 +385,23 @@ const accForm = ref({
 })
 
 const apiMask = ref<any>({})
+const testingProxyPool = ref(false)
+const proxyTestResults = ref<any[]>([])
 const apiForm = ref({
-  upbit_proxy_url: '',
-  enable_eqn_ws: true,
-  enable_eqn_rest: true,
+  kr_proxy_pool_text: '',
+  upbit_per_ip_interval_sec: 6.3,
   enable_binance_notice: true,
+  enable_upbit_notice: true,
   enable_bithumb_notice: true
+})
+
+const effectivePoolCount = computed(() => {
+  const lines = apiForm.value.kr_proxy_pool_text
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s && !s.startsWith('#'))
+  if (lines.length > 0) return lines.length
+  return Number(apiMask.value.kr_proxy_pool_count || 0)
 })
 
 const symbols = ref<any[]>([])
@@ -383,9 +447,9 @@ async function loadAll() {
   const { data } = await api.get('/settings')
   binanceAccounts.value = data.binance_accounts || []
   apiMask.value = data.api || {}
-  apiForm.value.enable_eqn_ws = !!data.api?.enable_eqn_ws
-  apiForm.value.enable_eqn_rest = !!data.api?.enable_eqn_rest
+  apiForm.value.upbit_per_ip_interval_sec = Number(data.api?.upbit_per_ip_interval_sec || 6.3)
   apiForm.value.enable_binance_notice = !!data.api?.enable_binance_notice
+  apiForm.value.enable_upbit_notice = !!data.api?.enable_upbit_notice
   apiForm.value.enable_bithumb_notice = !!data.api?.enable_bithumb_notice
 
   tgMask.value = data.telegram || {}
@@ -511,12 +575,12 @@ async function removeAccount(acc: BinanceAccountStatus) {
   }
 }
 
-async function saveSourcesAndUpbit() {
+async function saveSourcesAndProxyPool() {
   savingAPI.value = true
   try {
     await api.post('/settings/api', apiForm.value)
-    apiForm.value.upbit_proxy_url = ''
-    ElMessage.success('信号源配置已保存并热加载')
+    apiForm.value.kr_proxy_pool_text = ''
+    ElMessage.success('信号源与韩所代理池配置已保存并热加载')
     loadAll()
   } catch (err: any) {
     ElMessage.error(err.response?.data?.error || '保存失败')
@@ -525,26 +589,29 @@ async function saveSourcesAndUpbit() {
   }
 }
 
-async function testUpbitProxy() {
-  testingUpbitProxy.value = true
+async function testProxyPool() {
+  testingProxyPool.value = true
   try {
-    const { data } = await api.post('/settings/upbit-proxy/test', {
-      upbit_proxy_url: apiForm.value.upbit_proxy_url
+    const { data } = await api.post('/settings/proxy-pool/test', {
+      kr_proxy_pool_text: apiForm.value.kr_proxy_pool_text
     })
-    ElMessage.success(`Upbit 代理连通成功 (${data.latency_ms}ms) · 最新公告: ${String(data.latest_title || '').slice(0, 36)}`)
+    proxyTestResults.value = data.results || []
+    const okCount = proxyTestResults.value.filter((r: any) => r.upbit_ok && r.bithumb_ok).length
+    ElMessage.success(`检测完成：${okCount}/${proxyTestResults.value.length} 个节点 Upbit + Bithumb 均通过`)
   } catch (err: any) {
-    ElMessage.error(err.response?.data?.error || 'Upbit 代理测试失败')
+    ElMessage.error(err.response?.data?.error || '代理池检测失败')
   } finally {
-    testingUpbitProxy.value = false
+    testingProxyPool.value = false
   }
 }
 
-async function clearUpbitProxy() {
+async function clearProxyPool() {
   savingAPI.value = true
   try {
-    await api.post('/settings/api', { ...apiForm.value, upbit_proxy_url: '', clear_upbit_proxy: true })
-    apiForm.value.upbit_proxy_url = ''
-    ElMessage.success('已清空 Upbit 正文代理')
+    await api.post('/settings/api', { ...apiForm.value, kr_proxy_pool_text: '', clear_kr_proxy_pool: true })
+    apiForm.value.kr_proxy_pool_text = ''
+    proxyTestResults.value = []
+    ElMessage.success('已清空韩所代理池')
     loadAll()
   } catch (err: any) {
     ElMessage.error(err.response?.data?.error || '操作失败')

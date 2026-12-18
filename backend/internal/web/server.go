@@ -182,7 +182,7 @@ func (s *Server) registerRoutes() {
 
 		auth.GET("/settings", s.handleGetSettings)
 		auth.POST("/settings/api", s.handleSaveAPICredentials)
-		auth.POST("/settings/upbit-proxy/test", s.handleTestUpbitProxy)
+		auth.POST("/settings/proxy-pool/test", s.handleTestKRProxyPool)
 		auth.POST("/settings/binance-accounts", s.handleSaveBinanceAccount)
 		auth.PUT("/settings/binance-accounts/:id", s.handleSaveBinanceAccount)
 		auth.PUT("/settings/binance-accounts/:id/toggle", s.handleToggleBinanceAccount)
@@ -711,15 +711,19 @@ func (s *Server) handleGetSettings(c *gin.Context) {
 	fd := s.store.GetFlashDutySettings()
 	risk := s.store.GetGlobalRisk()
 
+	maskedPool := make([]string, 0, len(creds.KRProxyPool))
+	for _, p := range creds.KRProxyPool {
+		maskedPool = append(maskedPool, sources.MaskProxyURL(p))
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"binance_accounts": s.buildAccountStatuses(creds),
 		"api": map[string]any{
-			"upbit_proxy_mask":      config.MaskSecret(creds.UpbitProxyURL),
-			"upbit_has_proxy":       creds.UpbitProxyURL != "",
-			"enable_eqn_ws":         creds.EnableEqnWS,
-			"enable_eqn_rest":       creds.EnableEqnREST,
-			"enable_binance_notice": creds.EnableBinanceNotice,
-			"enable_bithumb_notice": creds.EnableBithumbNotice,
+			"kr_proxy_pool_masked":      maskedPool,
+			"kr_proxy_pool_count":       len(creds.KRProxyPool),
+			"upbit_per_ip_interval_sec": creds.UpbitPerIPInterval,
+			"enable_binance_notice":     creds.EnableBinanceNotice,
+			"enable_upbit_notice":       creds.EnableUpbitNotice,
+			"enable_bithumb_notice":     creds.EnableBithumbNotice,
 		},
 		"telegram": map[string]any{
 			"enabled":         tg.Enabled,
@@ -744,12 +748,12 @@ func (s *Server) handleGetSettings(c *gin.Context) {
 
 func (s *Server) handleSaveAPICredentials(c *gin.Context) {
 	var req struct {
-		UpbitProxyURL       string `json:"upbit_proxy_url"`
-		ClearUpbitProxy     bool   `json:"clear_upbit_proxy"`
-		EnableEqnWS         bool   `json:"enable_eqn_ws"`
-		EnableEqnREST       bool   `json:"enable_eqn_rest"`
-		EnableBinanceNotice bool   `json:"enable_binance_notice"`
-		EnableBithumbNotice bool   `json:"enable_bithumb_notice"`
+		KRProxyPoolText     string  `json:"kr_proxy_pool_text"`
+		ClearKRProxyPool    bool    `json:"clear_kr_proxy_pool"`
+		UpbitPerIPInterval  float64 `json:"upbit_per_ip_interval_sec"`
+		EnableBinanceNotice bool    `json:"enable_binance_notice"`
+		EnableUpbitNotice   bool    `json:"enable_upbit_notice"`
+		EnableBithumbNotice bool    `json:"enable_bithumb_notice"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "参数格式错误"})
@@ -757,17 +761,18 @@ func (s *Server) handleSaveAPICredentials(c *gin.Context) {
 	}
 
 	cur, _ := s.store.GetAPICredentials()
-	if req.ClearUpbitProxy {
-		cur.UpbitProxyURL = ""
-	} else if p := strings.TrimSpace(req.UpbitProxyURL); p != "" {
-		if idx := strings.Index(p, "#"); idx >= 0 {
-			p = strings.TrimSpace(p[:idx])
-		}
-		cur.UpbitProxyURL = p
+	if req.ClearKRProxyPool {
+		cur.KRProxyPool = []string{}
+	} else if strings.TrimSpace(req.KRProxyPoolText) != "" {
+		cur.KRProxyPool = sources.ParseProxyLines(req.KRProxyPoolText)
 	}
-	cur.EnableEqnWS = req.EnableEqnWS
-	cur.EnableEqnREST = req.EnableEqnREST
+	if req.UpbitPerIPInterval >= 1.0 && req.UpbitPerIPInterval <= 60.0 {
+		cur.UpbitPerIPInterval = req.UpbitPerIPInterval
+	} else if cur.UpbitPerIPInterval <= 0 {
+		cur.UpbitPerIPInterval = 6.3
+	}
 	cur.EnableBinanceNotice = req.EnableBinanceNotice
+	cur.EnableUpbitNotice = req.EnableUpbitNotice
 	cur.EnableBithumbNotice = req.EnableBithumbNotice
 
 	if err := s.store.SaveAPICredentials(cur); err != nil {
@@ -775,33 +780,30 @@ func (s *Server) handleSaveAPICredentials(c *gin.Context) {
 		return
 	}
 	s.engine.ApplyNewCredentials(context.Background(), cur)
-	s.log.Info("系统", "", "信号源与 Upbit 接入配置已保存并热加载")
+	s.log.Info("系统", "", "官方信号源与韩所代理池配置已保存并热加载（代理数: %d，Upbit 单 IP 间隔: %.1fs）",
+		len(cur.KRProxyPool), cur.UpbitPerIPInterval)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func (s *Server) handleTestUpbitProxy(c *gin.Context) {
+func (s *Server) handleTestKRProxyPool(c *gin.Context) {
 	var req struct {
-		UpbitProxyURL string `json:"upbit_proxy_url"`
+		KRProxyPoolText string `json:"kr_proxy_pool_text"`
 	}
 	_ = c.ShouldBindJSON(&req)
 
-	proxyURL := strings.TrimSpace(req.UpbitProxyURL)
-	if proxyURL == "" {
+	list := sources.ParseProxyLines(req.KRProxyPoolText)
+	if len(list) == 0 {
 		cur, _ := s.store.GetAPICredentials()
-		proxyURL = strings.TrimSpace(cur.UpbitProxyURL)
+		list = cur.KRProxyPool
 	}
-	if proxyURL == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请先填入 Upbit 正文代理地址"})
+	if len(list) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先输入或保存至少一条代理地址"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
-	ms, latestTitle, err := sources.TestUpbitProxy(ctx, proxyURL)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "latency_ms": ms})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "latency_ms": ms, "latest_title": latestTitle})
+	results := sources.TestKRProxyPool(ctx, list)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "results": results})
 }
 
 // handleSaveBinanceAccount 支持通过“+”新增或编辑任意独立币安实盘账户，并强制执行 DEC-07 提现高危拦截。

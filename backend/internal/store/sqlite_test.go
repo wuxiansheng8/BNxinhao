@@ -55,7 +55,9 @@ func TestMultiAccountCredentialsAndIntentIsolation(t *testing.T) {
 				CustomMarginUSDT: decimal.NewFromInt(50),
 			},
 		},
-		EnableEqnWS: true,
+		EnableUpbitNotice:  true,
+		UpbitPerIPInterval: 6.3,
+		KRProxyPool:        []string{"http://u:p@1.2.3.4:8080"},
 	}
 	if err := st.SaveAPICredentials(input); err != nil {
 		t.Fatalf("SaveAPICredentials failed: %v", err)

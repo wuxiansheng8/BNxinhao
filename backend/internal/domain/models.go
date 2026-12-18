@@ -372,10 +372,13 @@ type APICredentials struct {
 	BinanceKeyType      string           `json:"binance_key_type,omitempty"`
 	BinanceAPIKey       string           `json:"binance_api_key,omitempty"`
 	BinanceAPISecret    string           `json:"binance_api_secret,omitempty"`
-	UpbitProxyURL       string           `json:"upbit_proxy_url"` // 可选：仅当 Upbit 上新标题不含市场时，按需发1次请求拉取官方正文表格
-	EnableEqnWS         bool             `json:"enable_eqn_ws"`
-	EnableEqnREST       bool             `json:"enable_eqn_rest"`
+	// 韩所（Upbit + Bithumb）多 IP 共享代理池，落库逐条 AES-256-GCM 加密
+	KRProxyPool         []string         `json:"kr_proxy_pool"`
+	UpbitPerIPInterval  float64          `json:"upbit_per_ip_interval_sec"` // Upbit 单 IP 最小轮询间隔（秒），默认 6.3
+	// 旧单代理字段仅用于无缝迁移至 KRProxyPool
+	UpbitProxyURL       string           `json:"upbit_proxy_url,omitempty"`
 	EnableBinanceNotice bool             `json:"enable_binance_notice"`
+	EnableUpbitNotice   bool             `json:"enable_upbit_notice"`
 	EnableBithumbNotice bool             `json:"enable_bithumb_notice"`
 }
 

@@ -24,10 +24,12 @@ type bithumbNotice struct {
 }
 
 // BithumbREST 轮询 Bithumb 官方公告接口 (https://api.bithumb.com/v1/notices)。
+// 配置韩所代理池时自动多 IP 轮询提速；未配置时自动直连。
 type BithumbREST struct {
-	enabled bool
-	log     *logger.Logger
-	client  *http.Client
+	enabled      bool
+	pool         *KRProxyPool
+	log          *logger.Logger
+	directClient *http.Client
 
 	mu        sync.RWMutex
 	connected bool
@@ -38,17 +40,38 @@ type BithumbREST struct {
 	seen      map[string]int64
 }
 
-func NewBithumbREST(enabled bool, log *logger.Logger) *BithumbREST {
+func NewBithumbREST(enabled bool, pool *KRProxyPool, log *logger.Logger) *BithumbREST {
 	return &BithumbREST{
-		enabled: enabled,
-		log:     log,
-		client:  &http.Client{Timeout: 5 * time.Second},
-		seen:    make(map[string]int64),
+		enabled:      enabled,
+		pool:         pool,
+		log:          log,
+		directClient: &http.Client{Timeout: 5 * time.Second},
+		seen:         make(map[string]int64),
 	}
 }
 
-func (b *BithumbREST) Name() string  { return "bithumb_rest" }
-func (b *BithumbREST) Label() string { return "Bithumb 官方 REST" }
+func (b *BithumbREST) Name() string { return "bithumb_rest" }
+
+func (b *BithumbREST) Label() string {
+	n := b.pool.Len()
+	if n > 0 {
+		return fmt.Sprintf("Bithumb 官方 REST (%dIP · %.2fs)", n, b.effectiveInterval().Seconds())
+	}
+	return "Bithumb 官方 REST (直连)"
+}
+
+func (b *BithumbREST) effectiveInterval() time.Duration {
+	n := b.pool.Len()
+	if n <= 0 {
+		return 1200 * time.Millisecond
+	}
+	// Bithumb 官方单 IP 限制约 1 次/秒，单 IP 保守按 2.0s 分摊，多 IP 合并最快压至 350ms
+	ms := 2000 / n
+	if ms < 350 {
+		ms = 350
+	}
+	return time.Duration(ms) * time.Millisecond
+}
 
 func (b *BithumbREST) Status() domain.SourceHealth {
 	b.mu.RLock()
@@ -69,11 +92,15 @@ func (b *BithumbREST) Start(ctx context.Context, out chan<- domain.RawMessage) e
 	if !b.enabled {
 		return nil
 	}
+	interval := b.effectiveInterval()
 	b.poll(ctx, out, true)
-	b.log.Info("公告", "", "Bithumb 官方公告 REST 轮询已启动")
+	if b.pool.Len() > 0 {
+		b.log.Info("公告", "", "Bithumb 官方公告 REST 轮询已启动（共享代理池 %d 节点，轮询间隔 %.2fs）", b.pool.Len(), interval.Seconds())
+	} else {
+		b.log.Info("公告", "", "Bithumb 官方公告 REST 轮询已启动（直连模式，轮询间隔 %.2fs）", interval.Seconds())
+	}
 
-	// 官方限速：每 IP 每秒 1 次，设置为 1200ms 稳妥运行
-	ticker := time.NewTicker(1200 * time.Millisecond)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -86,15 +113,31 @@ func (b *BithumbREST) Start(ctx context.Context, out chan<- domain.RawMessage) e
 }
 
 func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, warmup bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.bithumb.com/v1/notices?count=5", nil)
+	var node *ProxyNode
+	client := b.directClient
+	if b.pool.Len() > 0 {
+		node = b.pool.PickForBithumb()
+		if node != nil && node.Client != nil {
+			client = node.Client
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://api.bithumb.com/v1/notices?count=5", nil)
 	if err != nil {
 		return
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+
 	t0 := time.Now()
-	resp, err := b.client.Do(req)
+	resp, err := client.Do(req)
 	rtt := time.Since(t0).Milliseconds()
 	if err != nil {
+		if node != nil {
+			b.pool.RecordBithumbResult(node, 0, err)
+		}
 		b.mu.Lock()
 		b.connected = false
 		b.lastErr = err.Error()
@@ -105,6 +148,14 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, wa
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil || resp.StatusCode != http.StatusOK {
+		if node != nil {
+			c429 := b.pool.RecordBithumbResult(node, resp.StatusCode, err)
+			if resp.StatusCode == http.StatusTooManyRequests {
+				b.log.Warn("公告", "", "Bithumb 代理 #%d (%s) 触发 429 限流（累计 429: %d 次），冷却 10s", node.Index, node.Host, c429)
+			}
+		} else if resp.StatusCode == http.StatusTooManyRequests {
+			b.log.Warn("公告", "", "Bithumb 直连触发 429 限流")
+		}
 		b.mu.Lock()
 		b.connected = false
 		b.lastErr = fmt.Sprintf("HTTP %d", resp.StatusCode)
@@ -115,6 +166,9 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, wa
 	var items []bithumbNotice
 	if err := json.Unmarshal(body, &items); err != nil {
 		return
+	}
+	if node != nil {
+		b.pool.RecordBithumbResult(node, http.StatusOK, nil)
 	}
 
 	b.mu.Lock()
@@ -136,7 +190,6 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage, wa
 		_, exists := b.seen[key]
 		if !exists {
 			if len(b.seen) > 2000 {
-				// 仅清理超过 6 小时的旧键，绝不整表清空以免重放当前页旧公告
 				cutoff := nowUnix - 6*3600
 				for k, ts := range b.seen {
 					if ts < cutoff {
