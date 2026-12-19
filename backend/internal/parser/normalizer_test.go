@@ -89,17 +89,46 @@ func TestNormalize_BinanceDelistingsAndFilters(t *testing.T) {
 		}
 	}
 
-	// 6. TradFi 股票永续合约必须拦截，不触发 LISTING
-	evTradFi := Normalize(domain.RawMessage{
+	// 6. TradFi 与 Stock Options 股票期权必须拦截，不触发 LISTING
+	for _, rejectTitle := range []string{
+		"Binance Futures Will Launch Multiple TradFi USDⓈ-Margined Perpetual Contracts (2026-12-17)",
+		"Binance Will Launch Stock Options on Anthropic (ANT)",
+	} {
+		evR := Normalize(domain.RawMessage{
+			Source:      "binance_ws",
+			VenueHint:   "BINANCE",
+			EventStatus: "CREATED",
+			Title:       rejectTitle,
+			PublishedAt: now,
+			ReceivedAt:  now,
+		})
+		if len(evR) > 0 && evR[0].EventType == domain.EventListing {
+			t.Fatalf("TradFi/股票期权不应触发加密 LISTING: %s -> %+v", rejectTitle, evR)
+		}
+	}
+
+	// 7. 币安 USDⓈ-Margined 合约上新绝不能被子串 margin 误杀
+	evFut1 := Normalize(domain.RawMessage{
 		Source:      "binance_ws",
 		VenueHint:   "BINANCE",
 		EventStatus: "CREATED",
-		Title:       "Binance Futures Will Launch Multiple TradFi USDⓈ-Margined Perpetual Contracts (2026-12-17)",
+		Title:       "Binance Futures Will Launch USDⓈ-Margined PREDICTUSDT Perpetual Contract Pre-Market Trading (2026-10-25)",
 		PublishedAt: now,
 		ReceivedAt:  now,
 	})
-	if len(evTradFi) > 0 && evTradFi[0].EventType == domain.EventListing {
-		t.Fatalf("TradFi 不应触发加密 LISTING: %+v", evTradFi)
+	if len(evFut1) != 1 || evFut1[0].EventType != domain.EventListing || evFut1[0].MarketScope != "FUTURES" || evFut1[0].Asset != "PREDICT" {
+		t.Fatalf("币安 USDⓈ-Margined 单币合约上新解析错误: %+v", evFut1)
+	}
+	evFut2 := Normalize(domain.RawMessage{
+		Source:      "binance_ws",
+		VenueHint:   "BINANCE",
+		EventStatus: "CREATED",
+		Title:       "Binance Futures Will Launch USDⓈ-Margined HYPEUSDC and TRXUSDC Perpetual Contracts (2026-11-16)",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evFut2) != 2 || evFut2[0].EventType != domain.EventListing || evFut2[0].Asset != "HYPE" || evFut2[1].Asset != "TRX" {
+		t.Fatalf("币安 USDⓈ-Margined 多币合约上新解析错误: %+v", evFut2)
 	}
 }
 
@@ -235,7 +264,7 @@ func TestNormalize_UpbitListingsAndDelistings(t *testing.T) {
 func TestNormalize_BithumbListingsDelistingsAndPromo(t *testing.T) {
 	now := time.Now().UTC()
 
-	// 1. Bithumb 单币上新
+	// 1. Bithumb 单币上新（含币种韩文名带 네트워크 的 Mind Network 真实案例）
 	ev1 := Normalize(domain.RawMessage{
 		Source:      "bithumb_rest",
 		VenueHint:   "BITHUMB",
@@ -248,18 +277,30 @@ func TestNormalize_BithumbListingsDelistingsAndPromo(t *testing.T) {
 	if len(ev1) != 1 || ev1[0].EventType != domain.EventListing || ev1[0].Asset != "GEN" || !equalStrings(ev1[0].QuoteMarkets, []string{"KRW"}) {
 		t.Fatalf("Bithumb 单币上新解析错误: %+v", ev1)
 	}
-
-	// 2. Bithumb 多币上新
-	ev2 := Normalize(domain.RawMessage{
+	evFHE := Normalize(domain.RawMessage{
 		Source:      "bithumb_rest",
 		VenueHint:   "BITHUMB",
 		EventStatus: "FIRST_SEEN",
-		Title:       "밈코인(MEME), 퀀트(QNT) 원화 마켓 추가",
+		Title:       "마인드네트워크(FHE) 원화 마켓 추가",
 		Body:        "CATEGORIES:마켓 추가",
 		PublishedAt: now,
 		ReceivedAt:  now,
 	})
-	if len(ev2) != 2 || ev2[0].EventType != domain.EventListing || ev2[0].Asset != "MEME" || ev2[1].Asset != "QNT" || !equalStrings(ev2[0].QuoteMarkets, []string{"KRW"}) {
+	if len(evFHE) != 1 || evFHE[0].EventType != domain.EventListing || evFHE[0].Asset != "FHE" || !equalStrings(evFHE[0].QuoteMarkets, []string{"KRW"}) {
+		t.Fatalf("Bithumb 含 네트워크 币种名上新解析错误: %+v", evFHE)
+	}
+
+	// 2. Bithumb 多币上新（含 Orochi Network (ON) 真实案例）
+	ev2 := Normalize(domain.RawMessage{
+		Source:      "bithumb_rest",
+		VenueHint:   "BITHUMB",
+		EventStatus: "FIRST_SEEN",
+		Title:       "오로치네트워크(ON), 생텀(SANC), 서브스퀴드(SQD) 원화 마켓 추가",
+		Body:        "CATEGORIES:마켓 추가",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(ev2) != 3 || ev2[0].EventType != domain.EventListing || ev2[0].Asset != "ON" || ev2[1].Asset != "SANC" || ev2[2].Asset != "SQD" || !equalStrings(ev2[0].QuoteMarkets, []string{"KRW"}) {
 		t.Fatalf("Bithumb 多币上新解析错误: %+v", ev2)
 	}
 

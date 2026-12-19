@@ -346,6 +346,8 @@ func upbitNeedsDetailFetch(title string) bool {
 	lower := strings.ToLower(title)
 	isListing := strings.Contains(title, "신규 거래지원") ||
 		strings.Contains(title, "마켓 추가") ||
+		strings.Contains(title, "마켓추가") ||
+		strings.Contains(title, "디지털 자산 추가") ||
 		strings.Contains(title, "거래지원 안내") ||
 		strings.Contains(lower, "market support") ||
 		strings.Contains(lower, "new trading support")

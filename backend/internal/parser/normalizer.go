@@ -13,7 +13,7 @@ import (
 var (
 	reParensTicker = regexp.MustCompile(`\(([A-Z0-9]{2,15})\)`)
 	rePairQuote    = regexp.MustCompile(`\b([A-Z0-9]{2,15})/(USDT|BTC|ETH|KRW|TRY|BRL|FDUSD|USDC|BNB|EUR|UAH)\b`)
-	reFuturesPair  = regexp.MustCompile(`\b([A-Z0-9]{2,15})USDT\b`)
+	reFuturesPair  = regexp.MustCompile(`\b([A-Z0-9]{2,15})(?:USDT|USDC)\b`)
 	reMarketsWord  = regexp.MustCompile(`\b(KRW|USDT|BTC|ETH)\b`)
 	reMultiLineKo  = regexp.MustCompile(`(?i)([A-Z0-9]{2,15})\s*\(([^)]*(?:KRW|USDT|BTC|ETH)[^)]*)\)`)
 	reWillListEn   = regexp.MustCompile(`(?i)(?:will\s+list|new\s+cryptocurrency\s+listing|market\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
@@ -150,11 +150,12 @@ func detectVenue(hint, lower string) string {
 }
 
 func classifyEvent(venue, title, titleLower, fullLower string) (domain.EventType, string, string) {
-	// 0. 优先排除上币纪念空投、交易大赛、营销活动及传统金融/股票类产品（TradFi / bStocks）
+	// 0. 优先排除上币纪念空投、交易大赛、营销活动、Binance Alpha、股票期权及传统金融/股票类产品（TradFi / bStocks）
 	promoKw := []string{
 		"이벤트", "에어드랍", "기념", "airdrop", "competition", "campaign",
 		"giveaway", "learn & earn", "learn and earn", "tournament", "promotion",
-		"tradfi", "bstocks", "tokenized securities",
+		"tradfi", "bstocks", "tokenized securities", "stock options", "stock trading",
+		"binance alpha",
 	}
 	for _, kw := range promoKw {
 		if strings.Contains(titleLower, kw) {
@@ -186,19 +187,31 @@ func classifyEvent(venue, title, titleLower, fullLower string) (domain.EventType
 	}
 
 	// 排除维护、充提暂停、理财、杠杆参数调整等干扰公告
+	// 注意：豁免明确的上新/下架表达（含韩所「마켓 추가 / 디지털 자산 추가」防止币种名带「네트워크」被误杀，
+	// 以及币安合约「USDⓈ-Margined / will launch」防止被子串「margin」误杀）
+	isExplicitListingOrDelisting := strings.Contains(titleLower, "will list") ||
+		strings.Contains(titleLower, "will delist") ||
+		(strings.Contains(titleLower, "will launch") && (strings.Contains(titleLower, "perpetual") || strings.Contains(titleLower, "futures") || strings.Contains(titleLower, "contract"))) ||
+		(strings.Contains(titleLower, "신규") && strings.Contains(titleLower, "거래지원")) ||
+		(strings.Contains(titleLower, "거래지원") && strings.Contains(titleLower, "종료")) ||
+		strings.Contains(titleLower, "마켓 추가") ||
+		strings.Contains(titleLower, "마켓추가") ||
+		strings.Contains(titleLower, "디지털 자산 추가")
+
 	maintenanceKw := []string{
 		"maintenance", "suspend", "suspension", "deposit", "withdrawal",
 		"입출금", "점검", "네트워크", "업그레이드", "margin", "earn", "simple earn",
 		"loan", "vip loan", "leverage", "funding rate", "adds ", "will add",
 		"유의종목", "warning",
 	}
-	for _, kw := range maintenanceKw {
-		if strings.Contains(titleLower, kw) &&
-			!strings.Contains(titleLower, "will list") &&
-			!strings.Contains(titleLower, "will delist") &&
-			!(strings.Contains(titleLower, "신규") && strings.Contains(titleLower, "거래지원")) &&
-			!(strings.Contains(titleLower, "거래지원") && strings.Contains(titleLower, "종료")) {
-			return domain.EventMaintenance, "ASSET_WIDE", "ASSET_WIDE"
+	if !isExplicitListingOrDelisting {
+		for _, kw := range maintenanceKw {
+			if strings.Contains(titleLower, kw) {
+				if kw == "margin" && (strings.Contains(titleLower, "usdⓢ-margined") || strings.Contains(titleLower, "usds-margined") || strings.Contains(titleLower, "coin-margined")) {
+					continue
+				}
+				return domain.EventMaintenance, "ASSET_WIDE", "ASSET_WIDE"
+			}
 		}
 	}
 
@@ -226,7 +239,9 @@ func classifyEvent(venue, title, titleLower, fullLower string) (domain.EventType
 		return domain.EventDelisting, "ASSET_WIDE", "ASSET_WIDE"
 	}
 
-	// 3. 上新判定（英/韩双语官方格式）
+	// 3. 上新判定（英/韩双语官方格式；will launch 仅限明确合约上新，防止匹配股票期权/活动）
+	isFuturesLaunch := strings.Contains(titleLower, "will launch") &&
+		(strings.Contains(titleLower, "futures") || strings.Contains(titleLower, "perpetual") || strings.Contains(titleLower, "contract"))
 	if !strings.Contains(titleLower, "resume listing") && (strings.Contains(titleLower, "will list") ||
 		strings.Contains(titleLower, "new cryptocurrency listing") ||
 		(strings.Contains(titleLower, "신규") && strings.Contains(titleLower, "거래지원")) ||
@@ -234,7 +249,7 @@ func classifyEvent(venue, title, titleLower, fullLower string) (domain.EventType
 		strings.Contains(titleLower, "마켓추가") ||
 		strings.Contains(titleLower, "디지털 자산 추가") ||
 		strings.Contains(titleLower, "market support") ||
-		strings.Contains(titleLower, "will launch")) {
+		isFuturesLaunch) {
 		if strings.Contains(titleLower, "futures") || strings.Contains(titleLower, "perpetual") {
 			return domain.EventListing, "FUTURES", "FUTURES_CONTRACT"
 		}
