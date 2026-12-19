@@ -11,14 +11,13 @@ import (
 
 // RawMessage 表示任意信号源适配器输出的标准原始消息结构。
 type RawMessage struct {
-	Source          string    `json:"source"`            // binance_ws, bithumb_rest, eqn_ws, eqn_rest
-	VenueHint       string    `json:"venue_hint"`        // BINANCE, UPBIT, BITHUMB, ""
+	Source          string    `json:"source"`            // binance_ws, upbit_rest, bithumb_rest
+	VenueHint       string    `json:"venue_hint"`        // BINANCE, UPBIT, BITHUMB
 	SourceMessageID string    `json:"source_message_id"` // 消息源自带 ID
 	EventStatus     string    `json:"event_status"`      // CREATED, UPDATED, FIRST_SEEN, UNKNOWN
 	Title           string    `json:"title"`
 	Body            string    `json:"body"`
 	URL             string    `json:"url"`
-	CoinsHint       []string  `json:"coins_hint"`
 	PublishedAt     time.Time `json:"published_at"` // T0 (UTC)
 	ReceivedAt      time.Time `json:"received_at"`  // T1 (含 monotonic clock)
 }
