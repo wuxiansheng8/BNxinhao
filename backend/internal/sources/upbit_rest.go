@@ -212,7 +212,11 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage) bool
 	resp, err := node.Client.Do(req)
 	rtt := time.Since(t0).Milliseconds()
 	if err != nil {
-		u.pool.RecordUpbitResult(node, 0, err)
+		_, _, cErr := u.pool.RecordUpbitResult(node, 0, err)
+		if ctx.Err() == nil {
+			u.log.Warn("公告", "", "Upbit 代理 #%d (%s) 连接失败/失效（累计失败: %d 次）: %v，该节点冷却 60s",
+				node.Index, node.Host, cErr, err)
+		}
 		u.markFailure(fmt.Sprintf("代理#%d(%s): %v", node.Index, node.Host, err))
 		return false
 	}
@@ -220,13 +224,17 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage) bool
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	if readErr != nil {
-		u.pool.RecordUpbitResult(node, resp.StatusCode, readErr)
+		_, _, cErr := u.pool.RecordUpbitResult(node, resp.StatusCode, readErr)
+		if ctx.Err() == nil {
+			u.log.Warn("公告", "", "Upbit 代理 #%d (%s) 响应读取失败（累计失败: %d 次）: %v，该节点冷却 60s",
+				node.Index, node.Host, cErr, readErr)
+		}
 		u.markFailure(fmt.Sprintf("代理#%d(%s) 读取失败", node.Index, node.Host))
 		return false
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		c429, c403 := u.pool.RecordUpbitResult(node, resp.StatusCode, nil)
+		c429, c403, _ := u.pool.RecordUpbitResult(node, resp.StatusCode, nil)
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests:
 			u.log.Warn("公告", "", "Upbit 代理 #%d (%s) 触发 429 限流（累计 429: %d 次，单 IP 间隔 %.1fs），该节点冷却 8s",
@@ -395,7 +403,7 @@ func (u *UpbitREST) fetchDetailRelay(ctx context.Context, noticeID int64, exclud
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			c429, c403 := u.pool.RecordUpbitResult(relayNode, resp.StatusCode, nil)
+			c429, c403, _ := u.pool.RecordUpbitResult(relayNode, resp.StatusCode, nil)
 			if resp.StatusCode == http.StatusTooManyRequests {
 				u.log.Warn("公告", "", "Upbit 详情接力代理 #%d (%s) 触发 429 限流（累计 429: %d 次），自动切换备用代理",
 					relayNode.Index, relayNode.Host, c429)

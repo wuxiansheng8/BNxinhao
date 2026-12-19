@@ -61,7 +61,7 @@ func TestKRProxyPool_UpbitRoundRobinAndRelay(t *testing.T) {
 	}
 
 	// 模拟节点 #1 触发 429 冷却，429 计数递增
-	c429, _ := pool.RecordUpbitResult(n1, http.StatusTooManyRequests, nil)
+	c429, _, _ := pool.RecordUpbitResult(n1, http.StatusTooManyRequests, nil)
 	if c429 != 1 {
 		t.Fatalf("expected 429 count 1, got %d", c429)
 	}

@@ -103,6 +103,7 @@ type ProxyNode struct {
 	upbitErr   atomic.Int64
 	bithumbOK  atomic.Int64
 	bithumb429 atomic.Int64
+	bithumbErr atomic.Int64
 }
 
 // KRProxyPool 供 Upbit 官方 REST 与 Bithumb 官方 REST 共享的多 IP 错峰轮询代理池。
@@ -205,15 +206,19 @@ func (p *KRProxyPool) PickForUpbit(excludeIdx int, minInterval time.Duration) (*
 	return best, 0
 }
 
-// RecordUpbitResult 记录单次 Upbit 请求结果，并在 429/403 时自动冷却该节点（429 冷却 8s，403 冷却 60s）。
-func (p *KRProxyPool) RecordUpbitResult(n *ProxyNode, statusCode int, err error) (count429 int64, count403 int64) {
+// RecordUpbitResult 记录单次 Upbit 请求结果，并在网络失效(60s)/429(8s)/403(60s)时自动冷却该节点。
+func (p *KRProxyPool) RecordUpbitResult(n *ProxyNode, statusCode int, err error) (count429 int64, count403 int64, countErr int64) {
 	if n == nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	now := time.Now()
 	switch {
 	case err != nil:
-		n.upbitErr.Add(1)
+		c := n.upbitErr.Add(1)
+		n.mu.Lock()
+		n.upbitCooldownUntil = now.Add(60 * time.Second)
+		n.mu.Unlock()
+		return n.upbit429.Load(), n.upbit403.Load(), c
 	case statusCode == http.StatusOK:
 		n.upbitOK.Add(1)
 	case statusCode == http.StatusTooManyRequests:
@@ -221,17 +226,18 @@ func (p *KRProxyPool) RecordUpbitResult(n *ProxyNode, statusCode int, err error)
 		n.mu.Lock()
 		n.upbitCooldownUntil = now.Add(8 * time.Second)
 		n.mu.Unlock()
-		return c, n.upbit403.Load()
+		return c, n.upbit403.Load(), n.upbitErr.Load()
 	case statusCode == http.StatusForbidden:
 		c := n.upbit403.Add(1)
 		n.mu.Lock()
 		n.upbitCooldownUntil = now.Add(60 * time.Second)
 		n.mu.Unlock()
-		return n.upbit429.Load(), c
+		return n.upbit429.Load(), c, n.upbitErr.Load()
 	default:
-		n.upbitErr.Add(1)
+		c := n.upbitErr.Add(1)
+		return n.upbit429.Load(), n.upbit403.Load(), c
 	}
-	return n.upbit429.Load(), n.upbit403.Load()
+	return n.upbit429.Load(), n.upbit403.Load(), n.upbitErr.Load()
 }
 
 // PickForBithumb 轮询挑选一个未冷却的节点访问 Bithumb。
@@ -256,23 +262,30 @@ func (p *KRProxyPool) PickForBithumb() *ProxyNode {
 	return p.nodes[start]
 }
 
-// RecordBithumbResult 记录单次 Bithumb 请求结果并在 429 时冷却 5 秒。
-func (p *KRProxyPool) RecordBithumbResult(n *ProxyNode, statusCode int, err error) int64 {
+// RecordBithumbResult 记录单次 Bithumb 请求结果并在网络失效(60s)/429(5s)时自动冷却该节点。
+func (p *KRProxyPool) RecordBithumbResult(n *ProxyNode, statusCode int, err error) (count429 int64, countErr int64) {
 	if n == nil {
-		return 0
+		return 0, 0
 	}
-	if err == nil && statusCode == http.StatusOK {
+	if err != nil {
+		c := n.bithumbErr.Add(1)
+		n.mu.Lock()
+		n.bithumbCooldownUntil = time.Now().Add(60 * time.Second)
+		n.mu.Unlock()
+		return n.bithumb429.Load(), c
+	}
+	if statusCode == http.StatusOK {
 		n.bithumbOK.Add(1)
-		return n.bithumb429.Load()
+		return n.bithumb429.Load(), n.bithumbErr.Load()
 	}
 	if statusCode == http.StatusTooManyRequests {
 		c := n.bithumb429.Add(1)
 		n.mu.Lock()
 		n.bithumbCooldownUntil = time.Now().Add(5 * time.Second)
 		n.mu.Unlock()
-		return c
+		return c, n.bithumbErr.Load()
 	}
-	return n.bithumb429.Load()
+	return n.bithumb429.Load(), n.bithumbErr.Load()
 }
 
 // ProxyTestResult 供前端《全局设置》一键并发检测代理池（出口 IP + Upbit 200 + Bithumb 200）。

@@ -166,7 +166,11 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage) {
 	rtt := time.Since(t0).Milliseconds()
 	if err != nil {
 		if node != nil {
-			b.pool.RecordBithumbResult(node, 0, err)
+			_, cErr := b.pool.RecordBithumbResult(node, 0, err)
+			if ctx.Err() == nil {
+				b.log.Warn("公告", "", "Bithumb 代理 #%d (%s) 连接失败/失效（累计失败: %d 次）: %v，该节点冷却 60s",
+					node.Index, node.Host, cErr, err)
+			}
 		}
 		b.markFailure(err.Error())
 		return
@@ -176,7 +180,7 @@ func (b *BithumbREST) poll(ctx context.Context, out chan<- domain.RawMessage) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if node != nil {
-			c429 := b.pool.RecordBithumbResult(node, resp.StatusCode, err)
+			c429, _ := b.pool.RecordBithumbResult(node, resp.StatusCode, err)
 			if resp.StatusCode == http.StatusTooManyRequests {
 				b.log.Warn("公告", "", "Bithumb 代理 #%d (%s) 触发 429 限流（累计 429: %d 次），冷却 5s", node.Index, node.Host, c429)
 			}
