@@ -118,6 +118,7 @@ type Engine struct {
 
 	posMu          sync.RWMutex
 	openPos        map[string]*domain.Position           // key: positionID (仅在 posMu 锁内读写)
+	openingSymbols map[string]bool                       // key: accountID|SYMBOL (并发发单防重开锁)
 	pendingEntries map[string][]exchange.UserStreamEvent // key: 发单前预登记的 entry clientOrderID -> 提前到达的用户流事件
 	entryByCID     map[string]string                     // key: entry clientOrderID -> positionID
 	exitByCID      map[string]string                     // key: exit clientOrderID -> positionID
@@ -150,6 +151,7 @@ func New(
 		rawCh:          make(chan domain.RawMessage, 256),
 		traders:        make(map[string]*accountTrader),
 		openPos:        make(map[string]*domain.Position),
+		openingSymbols: make(map[string]bool),
 		pendingEntries: make(map[string][]exchange.UserStreamEvent),
 		entryByCID:     make(map[string]string),
 		exitByCID:      make(map[string]string),
@@ -680,6 +682,50 @@ func (e *Engine) countAccountOpenPositions(accountID string) int {
 	return cnt
 }
 
+func openingSymbolKey(accountID, symbol string) string {
+	return accountID + "|" + strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+// accountHasOpenOrOpeningSymbol 检查指定账户是否已持有该交易对的在途持仓或正在发单开仓中。
+func (e *Engine) accountHasOpenOrOpeningSymbol(accountID, symbol string) (bool, string) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	e.posMu.RLock()
+	defer e.posMu.RUnlock()
+	for _, p := range e.openPos {
+		if p.AccountID == accountID && strings.EqualFold(p.Symbol, sym) {
+			return true, "已有在途仓位"
+		}
+	}
+	if e.openingSymbols[openingSymbolKey(accountID, sym)] {
+		return true, "正在发单开仓中"
+	}
+	return false, ""
+}
+
+// tryAcquireOpeningSymbol 原子占位，防止两家交易所同毫秒推送同一币种时并发重复开仓。
+func (e *Engine) tryAcquireOpeningSymbol(accountID, symbol string) (bool, string) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	key := openingSymbolKey(accountID, sym)
+	e.posMu.Lock()
+	defer e.posMu.Unlock()
+	for _, p := range e.openPos {
+		if p.AccountID == accountID && strings.EqualFold(p.Symbol, sym) {
+			return false, "已有在途仓位"
+		}
+	}
+	if e.openingSymbols[key] {
+		return false, "正在发单开仓中"
+	}
+	e.openingSymbols[key] = true
+	return true, ""
+}
+
+func (e *Engine) releaseOpeningSymbol(accountID, symbol string) {
+	e.posMu.Lock()
+	delete(e.openingSymbols, openingSymbolKey(accountID, symbol))
+	e.posMu.Unlock()
+}
+
 func (e *Engine) ForceRefreshSymbols(ctx context.Context) error {
 	if err := e.symbols.Refresh(ctx, e.publicRest); err != nil {
 		return err
@@ -825,6 +871,12 @@ func (e *Engine) handleRawMessage(ctx context.Context, raw domain.RawMessage) {
 				dupCount++
 				continue
 			}
+			if hasPos, stateDesc := e.accountHasOpenOrOpeningSymbol(accCfg.ID, rule.Symbol); hasPos {
+				msg := fmt.Sprintf("[%s] %s %s，拦截重复开仓", accCfg.Name, rule.Symbol, stateDesc)
+				e.log.Warn("风控", traceID, "账户 %s", msg)
+				posLimitReasons = append(posLimitReasons, msg)
+				continue
+			}
 			if risk.MaxConcurrentPos > 0 {
 				openCnt := e.countAccountOpenPositions(accCfg.ID)
 				if openCnt >= risk.MaxConcurrentPos {
@@ -896,6 +948,11 @@ func (e *Engine) handleRawMessage(ctx context.Context, raw domain.RawMessage) {
 		// 同一信号多账户并发成交时，电话告警只触发 1 次（防同毫秒多通电话轰炸），Telegram 逐账户推送明细
 		var phoneOnce sync.Once
 		for _, tr := range eligible {
+			accCfg := tr.snapshotConfig()
+			if ok, stateDesc := e.tryAcquireOpeningSymbol(accCfg.ID, rule.Symbol); !ok {
+				e.log.Warn("风控", traceID, "账户 [%s] %s %s，拦截重复开仓", accCfg.Name, rule.Symbol, stateDesc)
+				continue
+			}
 			go e.executeAccountEntry(ctx, traceID, tr, st, ev, rule, marketType, side, bt, refPrice, t1Mono, t4Mono, baseTrace, &phoneOnce)
 		}
 	}
@@ -1031,6 +1088,7 @@ func (e *Engine) executeAccountEntry(
 ) {
 	defer e.recoverPanic("单账户开仓执行")
 	accCfg := tr.snapshotConfig()
+	defer e.releaseOpeningSymbol(accCfg.ID, rule.Symbol)
 
 	// 若刚添加新账户或新上合约尚未完成该交易对的后台杠杆预同步，即时补齐一次同步（稳态命中内存仅 ~20ns 零网络开销）
 	overrideMaxLev := 0
