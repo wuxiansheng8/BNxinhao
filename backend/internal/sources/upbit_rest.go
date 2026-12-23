@@ -201,12 +201,16 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage) bool
 
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, upbitListURL, nil)
+	// 动态拼接毫秒时间戳 + no-cache 头，绕开 Cloudflare CDN 边缘旧缓存直达源站
+	reqURL := fmt.Sprintf("%s&_t=%d", upbitListURL, time.Now().UnixMilli())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return false
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
 
 	t0 := time.Now()
 	resp, err := node.Client.Do(req)
@@ -379,13 +383,16 @@ func (u *UpbitREST) fetchDetailRelay(ctx context.Context, noticeID int64, exclud
 		triedExclude = relayNode.Index
 
 		dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		req, err := http.NewRequestWithContext(dCtx, http.MethodGet, fmt.Sprintf(upbitDetailFmt, noticeID), nil)
+		detailURL := fmt.Sprintf("%s?_t=%d", fmt.Sprintf(upbitDetailFmt, noticeID), time.Now().UnixMilli())
+		req, err := http.NewRequestWithContext(dCtx, http.MethodGet, detailURL, nil)
 		if err != nil {
 			cancel()
 			return "", relayNode, 0, err
 		}
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "Mozilla/5.0")
+		req.Header.Set("Cache-Control", "no-cache")
+		req.Header.Set("Pragma", "no-cache")
 
 		t0 := time.Now()
 		resp, err := relayNode.Client.Do(req)
