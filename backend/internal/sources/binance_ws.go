@@ -86,12 +86,12 @@ func (b *BinanceAnnouncementWS) Start(ctx context.Context, out chan<- domain.Raw
 	if !b.enabled || b.apiKey == "" || b.apiSecret == "" {
 		return nil
 	}
-	backoff := 2 * time.Second
+	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := b.runSession(ctx, out)
+		wasConnected, err := b.runSession(ctx, out)
 		b.mu.Lock()
 		b.connected = false
 		if err != nil && ctx.Err() == nil {
@@ -101,14 +101,21 @@ func (b *BinanceAnnouncementWS) Start(ctx context.Context, out chan<- domain.Raw
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if wasConnected {
+			// 本次连接曾稳定在线，重置退避为 1 秒实现秒级重连，避免长期运行后退避卡在 32 秒漏公告
+			backoff = time.Second
+		}
 		b.log.Warn("公告", "", "币安官方公告 WS 断开 (%v)，%s 后重连", err, backoff)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(backoff):
 		}
-		if backoff < 30*time.Second {
+		if backoff < 15*time.Second {
 			backoff *= 2
+			if backoff > 15*time.Second {
+				backoff = 15 * time.Second
+			}
 		}
 	}
 }
@@ -119,14 +126,14 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(buf)
 }
 
-func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domain.RawMessage) error {
+func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domain.RawMessage) (bool, error) {
 	ts := time.Now().UTC().UnixMilli()
 	rnd := randomHex(16)
 	// 官方文档要求按参数字母序拼接签名：random, recvWindow, timestamp, topic
 	qs := fmt.Sprintf("random=%s&recvWindow=30000&timestamp=%d&topic=com_announcement_en", rnd, ts)
 	sig, err := exchange.SignPayload(b.keyType, b.apiSecret, qs)
 	if err != nil {
-		return fmt.Errorf("签名失败: %w", err)
+		return false, fmt.Errorf("签名失败: %w", err)
 	}
 	wsURL := fmt.Sprintf("wss://api.binance.com/sapi/wss?%s&signature=%s", qs, url.QueryEscape(sig))
 
@@ -135,7 +142,7 @@ func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domai
 		"X-MBX-APIKEY": []string{b.apiKey},
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer conn.Close()
 
@@ -192,7 +199,7 @@ func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domai
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			return err
+			return true, err
 		}
 		recvAt := time.Now()
 		var env binanceAnnEnvelope
@@ -229,7 +236,7 @@ func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domai
 			ReceivedAt:      recvAt,
 		}:
 		case <-ctx.Done():
-			return ctx.Err()
+			return true, ctx.Err()
 		}
 	}
 }
