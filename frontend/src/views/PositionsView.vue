@@ -39,45 +39,45 @@
         </template>
       </el-table-column>
 
-      <el-table-column label="账户" width="110">
+      <el-table-column label="账户" width="78">
         <template #default="{ row }">
           <el-tag size="small" effect="plain">{{ row.account_name || '主账户' }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="交易对" width="160">
+      <el-table-column label="交易对" min-width="115">
         <template #default="{ row }">
           <span>{{ row.symbol }}</span>
           <el-tag v-if="row.status === 'CLOSING'" size="small" type="danger" style="margin-left: 6px">平仓中</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="市场" width="80">
+      <el-table-column label="市场" width="64">
         <template #default="{ row }">
           <el-tag size="small" :type="row.market_type === 'FUTURES' ? 'warning' : 'info'">
             {{ row.market_type === 'FUTURES' ? '合约' : '现货' }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="方向" width="75">
+      <el-table-column label="方向" width="64">
         <template #default="{ row }">
           <el-tag size="small" :type="row.side === 'LONG' ? 'success' : 'danger'">
             {{ row.side === 'LONG' ? '做多' : '做空' }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="模式/杠杆" width="110">
+      <el-table-column label="模式/杠杆" width="88">
         <template #default="{ row }">
           {{ row.market_type === 'SPOT' ? '—' : `${row.margin_type === 'ISOLATED' ? '逐仓' : '全仓'} ${row.leverage}x` }}
         </template>
       </el-table-column>
-      <el-table-column prop="remaining_qty" label="剩余数量" width="110" />
-      <el-table-column prop="entry_price" label="开仓均价" width="110" />
-      <el-table-column prop="mark_price" label="最新价" width="110" />
-      <el-table-column label="强平价" width="105">
+      <el-table-column prop="remaining_qty" label="剩余数量" width="86" />
+      <el-table-column prop="entry_price" label="开仓均价" width="90" />
+      <el-table-column prop="mark_price" label="最新价" width="90" />
+      <el-table-column label="强平价" width="84">
         <template #default="{ row }">
           {{ row.market_type === 'SPOT' || !Number(row.liquidation_price) ? '—' : row.liquidation_price }}
         </template>
       </el-table-column>
-      <el-table-column label="实时浮盈" width="150">
+      <el-table-column label="实时浮盈" min-width="140">
         <template #default="{ row }">
           <span :class="Number(row.unrealized_pnl) >= 0 ? 'text-green' : 'text-red'" style="font-weight: 700">
             {{ Number(row.unrealized_pnl) >= 0 ? '+' : '' }}{{ Number(row.unrealized_pnl || 0).toFixed(2) }} U
@@ -85,10 +85,10 @@
           </span>
         </template>
       </el-table-column>
-      <el-table-column label="已持仓时间" width="105">
+      <el-table-column label="已持仓" width="80">
         <template #default="{ row }">{{ holdDuration(row.opened_at_ms) }}</template>
       </el-table-column>
-      <el-table-column label="手动干预" width="175" fixed="right">
+      <el-table-column label="手动干预" width="152">
         <template #default="{ row }">
           <el-button link type="danger" :disabled="row.status === 'CLOSING'" @click="closeOne(row)">
             {{ row.status === 'CLOSING' ? '平仓中...' : '市价全平' }}

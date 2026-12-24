@@ -19,7 +19,8 @@ var (
 	reWillListEn   = regexp.MustCompile(`(?i)(?:will\s+list|new\s+cryptocurrency\s+listing|market\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
 	reWillDelistEn = regexp.MustCompile(`(?i)(?:will\s+delist|notice\s+of\s+delisting|removal\s+of\s+trading\s+pairs|will\s+remove|termination\s+of\s+trading\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
 	reUpperToken   = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,14})\b`)
-	reClauseSplit  = regexp.MustCompile(`[;.\r\n]+`)
+	reClauseSplit      = regexp.MustCompile(`[;.\r\n]+`)
+	reKoWarnCommaStrip = regexp.MustCompile(`^.*?(?:거래\s*유의|투자\s*유의|유의\s*촉구)[^,]*,\s*`)
 	reHTMLTable    = regexp.MustCompile(`(?is)<table\b[^>]*>(.*?)</table>`)
 	reHTMLTableRow = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
 	reHTMLTableTD  = regexp.MustCompile(`(?is)<td\b[^>]*>(.*?)</td>`)
@@ -172,11 +173,16 @@ func classifyEvent(venue, title, titleLower, fullLower string) (domain.EventType
 	}
 
 	// 1. 观察/风险警示标签（Upbit/Bithumb 거래유의 / 거래 유의 / 유의 촉구、币安 Monitoring Tag）
-	if strings.Contains(titleLower, "monitoring tag") ||
+	// 若同标题同时包含下架语义（如 Bithumb 合并公告「사이버(CYBER) 거래유의종목 지정 해제 및 이니시아(INIT) 거래지원 종료」），
+	// 不得归为 WARNING，放行至下方 DELISTING 判定并仅提取下架子句中的币种。
+	hasExplicitDelist := strings.Contains(titleLower, "delist") ||
+		(strings.Contains(titleLower, "거래지원") && strings.Contains(titleLower, "종료")) ||
+		strings.Contains(titleLower, "상장폐지")
+	if !hasExplicitDelist && (strings.Contains(titleLower, "monitoring tag") ||
 		strings.Contains(titleLower, "투자유의") ||
 		strings.Contains(titleLower, "거래유의") ||
 		strings.Contains(titleLower, "거래 유의") ||
-		strings.Contains(titleLower, "유의 촉구") {
+		strings.Contains(titleLower, "유의 촉구")) {
 		return domain.EventWarning, "ASSET_WIDE", "ASSET_WIDE"
 	}
 
@@ -433,16 +439,35 @@ func extractAssets(title, body string, evType domain.EventType, targetType strin
 		}
 	}
 
+	// 专治韩所合并公告（如 Bithumb「사이버(CYBER) 거래유의종목 지정 해제 및 이니시아(INIT) 거래지원 종료」或逗号拼接变体）：
+	// 当下架标题同时混有「交易留意解除/延长」子句时，仅从含下架语义的子句提取币种，防止误做空被解除留意的利好币种。
+	extractTitle := title
+	if evType == domain.EventDelisting &&
+		(strings.Contains(title, "거래유의") || strings.Contains(title, "거래 유의") || strings.Contains(title, "투자유의") || strings.Contains(title, "유의 촉구")) {
+		if strings.Contains(title, "및") {
+			var delistParts []string
+			for _, seg := range strings.Split(title, "및") {
+				if (strings.Contains(seg, "거래지원") && strings.Contains(seg, "종료")) || strings.Contains(seg, "상장폐지") {
+					delistParts = append(delistParts, seg)
+				}
+			}
+			if len(delistParts) > 0 {
+				extractTitle = strings.Join(delistParts, " ")
+			}
+		}
+		extractTitle = reKoWarnCommaStrip.ReplaceAllString(extractTitle, "")
+	}
+
 	// 括号内的 Ticker，如 "Binance Will List XYZ (XYZ)" 或 "낫코인(NOT), 오로치네트워크(ON)"
-	for _, m := range reParensTicker.FindAllStringSubmatch(title, -1) {
+	for _, m := range reParensTicker.FindAllStringSubmatch(extractTitle, -1) {
 		add(m[1], true)
 	}
 	// 交易对如 ABC/USDT 或 ABCUSDT
-	for _, m := range rePairQuote.FindAllStringSubmatch(title, -1) {
+	for _, m := range rePairQuote.FindAllStringSubmatch(extractTitle, -1) {
 		add(m[1], false)
 	}
 	if targetType == "FUTURES_CONTRACT" {
-		for _, m := range reFuturesPair.FindAllStringSubmatch(title, -1) {
+		for _, m := range reFuturesPair.FindAllStringSubmatch(extractTitle, -1) {
 			add(m[1], false)
 		}
 	}

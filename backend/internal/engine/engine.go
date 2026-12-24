@@ -126,6 +126,7 @@ type Engine struct {
 	closeFilled    map[string]decimal.Decimal            // key: close clientOrderID -> 已扣减的累计成交量（防重试重复扣仓）
 	persistedHWM   map[string]decimal.Decimal            // key: positionID -> 最近一次落库的 HighWaterMarkPct
 	staleAlertAtMs atomic.Int64
+	extSyncBusy    atomic.Bool
 
 	onUpdate func(topic string, payload any)
 
@@ -1858,6 +1859,9 @@ func (e *Engine) positionGuardLoop(ctx context.Context) {
 	defer e.recoverPanic("持仓守护")
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
+	// 仅在存在在途持仓时每 15 秒轻对账币安真实仓位，自动归档在币安 App/网页手动平掉的仓位（无持仓时 0 请求）
+	syncTicker := time.NewTicker(15 * time.Second)
+	defer syncTicker.Stop()
 
 	for {
 		select {
@@ -1865,6 +1869,228 @@ func (e *Engine) positionGuardLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			e.checkAllOpenPositions(ctx)
+		case <-syncTicker.C:
+			if e.extSyncBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer e.extSyncBusy.Store(false)
+					defer e.recoverPanic("在途持仓外部平仓同步")
+					e.syncExternalClosedPositions(ctx)
+				}()
+			}
+		}
+	}
+}
+
+// cleanupClosedPositionMapsLocked 在持仓进入 CLOSED 并从 openPos 移除时，顺带回收关联索引防止长期运行内存累积（调用方须持有 posMu 写锁）。
+func (e *Engine) cleanupClosedPositionMapsLocked(pos *domain.Position) {
+	if pos == nil {
+		return
+	}
+	delete(e.persistedHWM, pos.ID)
+	for cid, pid := range e.entryByCID {
+		if pid == pos.ID {
+			delete(e.entryByCID, cid)
+		}
+	}
+	if pos.CloseClientOrderID != "" {
+		delete(e.closeByCID, pos.CloseClientOrderID)
+		delete(e.closeFilled, pos.CloseClientOrderID)
+	}
+	for _, eo := range pos.ExitOrders {
+		if eo.ClientOrderID != "" {
+			delete(e.exitByCID, eo.ClientOrderID)
+		}
+	}
+}
+
+// syncExternalClosedPositions 定期核对在途 OPEN 持仓与币安真实持仓/余额，
+// 若操作员在币安 App/网页手动平仓或减仓（或 WS 闪断漏收止盈回报），自动核实止盈单、同步状态并归档。
+func (e *Engine) syncExternalClosedPositions(ctx context.Context) {
+	nowMs := time.Now().UTC().UnixMilli()
+	e.posMu.RLock()
+	snaps := make([]domain.Position, 0, len(e.openPos))
+	needFutAccs := make(map[string]bool)
+	needSpotAccs := make(map[string]bool)
+	for _, p := range e.openPos {
+		// 仅核对已开仓超过 10 秒的 OPEN 持仓，避免与刚开仓或正在强平的订单竞态
+		if p.Status != "OPEN" || nowMs-p.OpenedAtMs < 10_000 {
+			continue
+		}
+		cp := clonePosition(p)
+		snaps = append(snaps, cp)
+		if cp.MarketType == "SPOT" {
+			needSpotAccs[cp.AccountID] = true
+		} else {
+			needFutAccs[cp.AccountID] = true
+		}
+	}
+	e.posMu.RUnlock()
+
+	if len(snaps) == 0 {
+		return
+	}
+
+	futByAcc := make(map[string][]exchange.FuturesPositionItem, len(needFutAccs))
+	for accID := range needFutAccs {
+		tr := e.getTrader(accID)
+		if tr == nil {
+			continue
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		items, err := tr.rest.FetchAllActiveFuturesPositions(qCtx)
+		cancel()
+		if err != nil {
+			continue
+		}
+		futByAcc[accID] = items
+	}
+
+	spotByAcc := make(map[string]map[string]exchange.SpotAssetBalance, len(needSpotAccs))
+	for accID := range needSpotAccs {
+		tr := e.getTrader(accID)
+		if tr == nil {
+			continue
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		bals, err := tr.rest.FetchSpotAssetBalances(qCtx)
+		cancel()
+		if err != nil {
+			continue
+		}
+		spotByAcc[accID] = bals
+	}
+
+	for _, ps := range snaps {
+		tr := e.getTrader(ps.AccountID)
+		if tr == nil {
+			continue
+		}
+		var actualQty decimal.Decimal
+		checked := false
+
+		if ps.MarketType == "FUTURES" {
+			items, ok := futByAcc[ps.AccountID]
+			if !ok {
+				continue
+			}
+			checked = true
+			for _, fp := range items {
+				if !strings.EqualFold(fp.Symbol, ps.Symbol) {
+					continue
+				}
+				if fp.PositionSide == "LONG" || fp.PositionSide == "SHORT" {
+					if fp.PositionSide == ps.Side {
+						actualQty = actualQty.Add(fp.PositionAmt.Abs())
+					}
+				} else {
+					if (ps.Side == "LONG" && fp.PositionAmt.IsPositive()) ||
+						(ps.Side == "SHORT" && fp.PositionAmt.IsNegative()) {
+						actualQty = actualQty.Add(fp.PositionAmt.Abs())
+					}
+				}
+			}
+		} else {
+			bals, ok := spotByAcc[ps.AccountID]
+			if !ok {
+				continue
+			}
+			checked = true
+			baseAsset := strings.ToUpper(strings.TrimSpace(ps.BaseAsset))
+			if baseAsset == "" {
+				baseAsset = strings.TrimSuffix(strings.ToUpper(ps.Symbol), "USDT")
+			}
+			if bal, exists := bals[baseAsset]; exists {
+				actualQty = bal.Total
+			}
+			if r, hasRule := e.symbols.ResolveSpot(baseAsset); hasRule && r.StepSize.IsPositive() {
+				actualQty = market.FloorStep(actualQty, r.StepSize)
+			}
+		}
+
+		if !checked {
+			continue
+		}
+
+		minThreshold := decimal.Zero
+		if ps.MarketType == "SPOT" {
+			baseAsset := strings.ToUpper(strings.TrimSpace(ps.BaseAsset))
+			if baseAsset == "" {
+				baseAsset = strings.TrimSuffix(strings.ToUpper(ps.Symbol), "USDT")
+			}
+			if r, ok := e.symbols.ResolveSpot(baseAsset); ok && r.MinQty.IsPositive() {
+				minThreshold = r.MinQty
+			}
+		}
+
+		isGone := !actualQty.IsPositive() || (minThreshold.IsPositive() && actualQty.LessThan(minThreshold))
+		if isGone {
+			// 先安全撤销并核实所有未完结止盈单：若其实是 WS 闪断期间止盈单成交，cancelAndReconcileExitOrders 会自动查单补齐真实盈亏！
+			if err := e.cancelAndReconcileExitOrders(ctx, tr, ps.ID); err != nil {
+				continue
+			}
+
+			var closedSnap *domain.Position
+			wasTPFilled := false
+			e.posMu.Lock()
+			if live := e.openPos[ps.ID]; live != nil && live.Status == "OPEN" {
+				if !live.RemainingQty.IsPositive() {
+					wasTPFilled = true
+				}
+				live.RemainingQty = decimal.Zero
+				live.Status = "CLOSED"
+				live.CloseClientOrderID = ""
+				live.ClosedAtMs = time.Now().UTC().UnixMilli()
+				cp := clonePosition(live)
+				closedSnap = &cp
+				e.cleanupClosedPositionMapsLocked(live)
+				delete(e.openPos, ps.ID)
+			}
+			e.posMu.Unlock()
+
+			if closedSnap == nil {
+				continue
+			}
+			_ = e.store.UpsertPositionSync(closedSnap)
+			if wasTPFilled {
+				e.log.Info("成交", "", "[账户:%s] 对账确认 %s %s 止盈单已全部成交完结，累计已实现盈亏=%s U",
+					closedSnap.AccountName, closedSnap.Symbol, closedSnap.Side, closedSnap.RealizedPnL.StringFixed(2))
+			} else {
+				e.log.Info("成交", "", "[账户:%s] 检测到 %s %s 已在币安手动平仓，自动清理挂单并同步归档",
+					closedSnap.AccountName, closedSnap.Symbol, closedSnap.Side)
+			}
+			go func(t *accountTrader) {
+				e.refreshAccountBalance(context.Background(), t)
+				e.emitUpdate("accounts", e.AccountStatuses())
+			}(tr)
+			e.emitUpdate("position", closedSnap)
+			e.emitUpdate("positions_tick", e.OpenPositionsSnapshot())
+		} else if actualQty.LessThan(ps.RemainingQty) {
+			// 若仓位减少，先查一遍未完结止盈单看是否由某档止盈成交引起，再将剩余差额对齐
+			for i, eo := range ps.ExitOrders {
+				if eo.ClientOrderID == "" || (eo.Status != "PENDING" && eo.Status != "NEW" && eo.Status != "PARTIALLY_FILLED") {
+					continue
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				qResp, qErr := tr.rest.QueryOrder(qCtx, ps.MarketType, ps.Symbol, eo.ClientOrderID)
+				cancel()
+				if qErr == nil {
+					e.syncExitOrderFillDelta(ps.ID, i, qResp)
+				}
+			}
+			var updatedSnap *domain.Position
+			e.posMu.Lock()
+			if live := e.openPos[ps.ID]; live != nil && live.Status == "OPEN" && actualQty.LessThan(live.RemainingQty) {
+				live.RemainingQty = actualQty
+				cp := clonePosition(live)
+				updatedSnap = &cp
+			}
+			e.posMu.Unlock()
+			if updatedSnap != nil {
+				_ = e.store.UpsertPositionSync(updatedSnap)
+				e.log.Info("成交", "", "[账户:%s] 检测到 %s %s 在币安被手动部分减仓，剩余数量同步为 %s",
+					updatedSnap.AccountName, updatedSnap.Symbol, updatedSnap.Side, actualQty.String())
+				e.emitUpdate("position", updatedSnap)
+			}
 		}
 	}
 }
@@ -2260,6 +2486,87 @@ func (e *Engine) applyCloseOrderExecution(posID, cid string, resp exchange.Order
 	return closed, updated
 }
 
+// archiveIfAlreadyClosedOnExchange 在市价平仓单遇到交易所明确业务拒单（如 -2022 ReduceOnly 拒单 / -2010 现货余额不足）时，
+// 立即核查该账户在币安的真实持仓/余额；若确已归零（说明用户已在币安手动平掉），直接平滑归档 CLOSED 并返回 true。
+func (e *Engine) archiveIfAlreadyClosedOnExchange(ctx context.Context, tr *accountTrader, posID string, posSnap domain.Position) bool {
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	actualQty := decimal.Zero
+	if posSnap.MarketType == "FUTURES" {
+		items, err := tr.rest.FetchAllActiveFuturesPositions(qCtx)
+		if err != nil {
+			return false
+		}
+		for _, fp := range items {
+			if !strings.EqualFold(fp.Symbol, posSnap.Symbol) {
+				continue
+			}
+			if fp.PositionSide == "LONG" || fp.PositionSide == "SHORT" {
+				if fp.PositionSide == posSnap.Side {
+					actualQty = actualQty.Add(fp.PositionAmt.Abs())
+				}
+			} else if (posSnap.Side == "LONG" && fp.PositionAmt.IsPositive()) ||
+				(posSnap.Side == "SHORT" && fp.PositionAmt.IsNegative()) {
+				actualQty = actualQty.Add(fp.PositionAmt.Abs())
+			}
+		}
+		if actualQty.IsPositive() {
+			return false
+		}
+	} else {
+		bals, err := tr.rest.FetchSpotAssetBalances(qCtx)
+		if err != nil {
+			return false
+		}
+		baseAsset := strings.ToUpper(strings.TrimSpace(posSnap.BaseAsset))
+		if baseAsset == "" {
+			baseAsset = strings.TrimSuffix(strings.ToUpper(posSnap.Symbol), "USDT")
+		}
+		if bal, ok := bals[baseAsset]; ok {
+			actualQty = bal.Total
+		}
+		minQty := decimal.Zero
+		if r, ok := e.symbols.ResolveSpot(baseAsset); ok {
+			if r.StepSize.IsPositive() {
+				actualQty = market.FloorStep(actualQty, r.StepSize)
+			}
+			minQty = r.MinQty
+		}
+		if actualQty.IsPositive() && (!minQty.IsPositive() || actualQty.GreaterThanOrEqual(minQty)) {
+			return false
+		}
+	}
+
+	var closedSnap *domain.Position
+	e.posMu.Lock()
+	if cur := e.openPos[posID]; cur != nil {
+		cur.RemainingQty = decimal.Zero
+		cur.Status = "CLOSED"
+		cur.CloseClientOrderID = ""
+		cur.ClosedAtMs = time.Now().UTC().UnixMilli()
+		cp := clonePosition(cur)
+		closedSnap = &cp
+		e.cleanupClosedPositionMapsLocked(cur)
+		delete(e.openPos, posID)
+	}
+	e.posMu.Unlock()
+
+	if closedSnap == nil {
+		return true
+	}
+	_ = e.store.UpsertPositionSync(closedSnap)
+	e.log.Info("成交", "", "[账户:%s] 核实 %s %s 在币安已无实际持仓（已在外部手动平仓），自动同步归档",
+		closedSnap.AccountName, closedSnap.Symbol, closedSnap.Side)
+	go func(t *accountTrader) {
+		e.refreshAccountBalance(context.Background(), t)
+		e.emitUpdate("accounts", e.AccountStatuses())
+	}(tr)
+	e.emitUpdate("position", closedSnap)
+	e.emitUpdate("positions_tick", e.OpenPositionsSnapshot())
+	return true
+}
+
 // ForceClosePosition 采用可恢复 CLOSING 状态机：保留监控表内 -> 确认撤止盈单 -> 校验历史超时平仓单防重平 -> 按实际成交量归零后标 CLOSED。
 func (e *Engine) ForceClosePosition(ctx context.Context, posID, reasonType, reasonDesc string) error {
 	e.posMu.Lock()
@@ -2414,9 +2721,15 @@ func (e *Engine) ForceClosePosition(ctx context.Context, posID, reasonType, reas
 	cancel()
 	if err != nil {
 		if exchange.IsExplicitReject(err) {
-			// 交易所明确业务拒单（0成交）：清空 CloseClientOrderID 并回退 OPEN
+			// 若用户在网页点击“市价全平”前其实已在币安 App 手动平掉了仓位，币安会返回 -2022 ReduceOnly 拒单（或现货 -2010 余额不足）；
+			// 立即核查一次交易所真实持仓，若确已归零则直接平滑归档 CLOSED，不弹错误告警！
+			if e.archiveIfAlreadyClosedOnExchange(ctx, tr, posID, posSnap) {
+				return nil
+			}
+			// 交易所其他明确业务拒单（0成交）：清空 CloseClientOrderID 并回退 OPEN
 			e.posMu.Lock()
 			if cur := e.openPos[posID]; cur != nil {
+				delete(e.closeByCID, cid)
 				cur.CloseClientOrderID = ""
 			}
 			e.posMu.Unlock()

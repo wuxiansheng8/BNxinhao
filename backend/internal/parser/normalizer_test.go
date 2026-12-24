@@ -332,6 +332,34 @@ func TestNormalize_BithumbListingsDelistingsAndPromo(t *testing.T) {
 		t.Fatalf("Bithumb 多币下架解析错误: %+v", ev4)
 	}
 
+	// 4.5 Bithumb 合并公告（解除交易留意 + 下架同发，覆盖 및 / 前后倒序 / 逗号+多币下架变体）：绝不误做空 CYBER
+	for _, tc := range []struct {
+		title string
+		want  []string
+	}{
+		{"사이버(CYBER) 거래유의종목 지정 해제 및 이니시아(INIT) 거래지원 종료", []string{"INIT"}},
+		{"이니시아(INIT) 거래지원 종료 및 사이버(CYBER) 거래유의종목 지정 해제", []string{"INIT"}},
+		{"사이버(CYBER) 거래유의종목 지정 해제, 아하토큰(AHT), 시빅(CVC) 거래지원 종료", []string{"AHT", "CVC"}},
+	} {
+		evCombined := Normalize(domain.RawMessage{
+			Source:      "bithumb_rest",
+			VenueHint:   "BITHUMB",
+			EventStatus: "FIRST_SEEN",
+			Title:       tc.title,
+			Body:        "CATEGORIES:거래지원종료,거래유의",
+			PublishedAt: now,
+			ReceivedAt:  now,
+		})
+		if len(evCombined) != len(tc.want) {
+			t.Fatalf("合并公告 %q 期望 %v，实际: %+v", tc.title, tc.want, evCombined)
+		}
+		for i, w := range tc.want {
+			if evCombined[i].EventType != domain.EventDelisting || evCombined[i].Asset != w {
+				t.Fatalf("合并公告 %q 第 %d 项期望 DELISTING %s，实际: %+v", tc.title, i, w, evCombined[i])
+			}
+		}
+	}
+
 	// 5. Bithumb 上币纪念空投活动必须拦截
 	evPromo := Normalize(domain.RawMessage{
 		Source:      "bithumb_rest",
