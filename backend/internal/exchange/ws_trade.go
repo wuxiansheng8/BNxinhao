@@ -157,7 +157,7 @@ func (w *wsClient) status(label string) domain.SourceHealth {
 }
 
 func (w *wsClient) runLoop(ctx context.Context) {
-	backoff := 2 * time.Second
+	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return
@@ -175,7 +175,7 @@ func (w *wsClient) runLoop(ctx context.Context) {
 			continue
 		}
 
-		err := w.runSession(ctx)
+		wasConnected, err := w.runSession(ctx)
 		w.stateMu.Lock()
 		w.connected = false
 		if err != nil && ctx.Err() == nil {
@@ -185,23 +185,30 @@ func (w *wsClient) runLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if wasConnected {
+			// 本次连接曾成功在线（如 23 小时例行轮换），重置退避为 1 秒实现秒级重连，消除 32 秒空窗期
+			backoff = time.Second
+		}
 		w.log.Warn("交易", "", "%s%s WS 连接断开 (%v)，%s 后重连", w.accountPrefix(), w.marketType, err, backoff)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
-		if backoff < 20*time.Second {
+		if backoff < 15*time.Second {
 			backoff *= 2
+			if backoff > 15*time.Second {
+				backoff = 15 * time.Second
+			}
 		}
 	}
 }
 
-func (w *wsClient) runSession(ctx context.Context) error {
+func (w *wsClient) runSession(ctx context.Context) (bool, error) {
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	conn, _, err := dialer.DialContext(ctx, w.endpoint, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		w.connMu.Lock()
@@ -279,7 +286,7 @@ func (w *wsClient) runSession(ctx context.Context) error {
 	kt, _, _ := w.getKeys()
 	if kt == "ED25519" {
 		if err := w.sessionLogon(sCtx); err != nil {
-			return fmt.Errorf("Ed25519 session.logon 失败: %w", err)
+			return false, fmt.Errorf("Ed25519 session.logon 失败: %w", err)
 		}
 		w.connMu.Lock()
 		w.authedEd25519 = true
@@ -305,9 +312,9 @@ func (w *wsClient) runSession(ctx context.Context) error {
 	for {
 		select {
 		case <-sCtx.Done():
-			return sCtx.Err()
+			return true, sCtx.Err()
 		case err := <-readErrCh:
-			return err
+			return true, err
 		case <-pingTicker.C:
 			w.connMu.Lock()
 			pongMu.Lock()
@@ -316,7 +323,7 @@ func (w *wsClient) runSession(ctx context.Context) error {
 			pongMu.Unlock()
 			w.connMu.Unlock()
 			if err != nil {
-				return err
+				return true, err
 			}
 		}
 	}

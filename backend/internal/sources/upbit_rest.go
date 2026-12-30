@@ -22,7 +22,9 @@ const (
 	upbitDetailFmt = "https://api-manager.upbit.com/api/v1/announcements/%d"
 )
 
-var reUpbitTitleHasMarket = regexp.MustCompile(`(?i)\b(KRW|BTC|USDT)\b|원화\s*마켓|한화\s*마켓|韩元`)
+// reUpbitTitleHasMarket 匹配 Upbit 标题中明确写出的市场标签（如 "(BTC, USDT 마켓)"、"KRW, USDT 마켓"、"원화 마켓"），
+// 同时防止把无市场标题中假想的括号币名 "(USDT)" 误判为市场标签。
+var reUpbitTitleHasMarket = regexp.MustCompile(`(?i)(?:\b(?:KRW|BTC|USDT)\b[^()]*?(?:마켓|market)|원화\s*마켓|한화\s*마켓)`)
 
 type upbitListResponse struct {
 	Success bool `json:"success"`
@@ -343,9 +345,7 @@ func (u *UpbitREST) poll(ctx context.Context, out chan<- domain.RawMessage) bool
 	return true
 }
 
-var reUpbitAssetParen = regexp.MustCompile(`\([A-Z0-9]{2,15}\)`)
-
-// upbitNeedsDetailFetch 判断 Upbit 公告标题是否缺少市场信息或属于多币种合发上新，需要接力拉取官方正文表格。
+// upbitNeedsDetailFetch 判断 Upbit 上新公告标题是否未标明市场信息（如多币各自市场不同），需要接力拉取官方正文表格。
 func upbitNeedsDetailFetch(title string) bool {
 	lower := strings.ToLower(title)
 	isListing := strings.Contains(title, "신규 거래지원") ||
@@ -358,11 +358,8 @@ func upbitNeedsDetailFetch(title string) bool {
 	if !isListing {
 		return false
 	}
-	// 多币种合发上新（标题中出现 >=2 个 (TICKER)）一律拉取官方正文表格，确保每个币独立对应各自支持市场
-	if len(reUpbitAssetParen.FindAllString(title, -1)) >= 2 {
-		return true
-	}
-	// 单币种若标题已明确包含市场标签（例如 "(KRW, BTC, USDT 마켓)"），无需多等 40ms 拉正文，直接 0 延迟触发
+	// Upbit 官方规范：凡各币市场不同（如 NOT=KRW+USDT, AEON=BTC+USDT），标题一律不写市场，此时换空闲 IP 拉取正文表格；
+	// 凡标题已明确写出市场（无论是单币还是多币如 "MAGMA, FRAX 신규 거래지원 안내 (BTC, USDT 마켓)"），所有币均共享该市场，直接 0ms 触发！
 	return !reUpbitTitleHasMarket.MatchString(title)
 }
 
