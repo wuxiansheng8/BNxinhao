@@ -182,6 +182,185 @@ func TestEarlyUserStreamBufferedBeforeEntryResponse(t *testing.T) {
 	}
 }
 
+// TestMarketEntryAvgPriceBackfillFromUserStream 验证市价单同步响应 avgPrice="0" 时：
+// 1) 优先从同毫秒已缓冲的 UserStream 成交事件回填真实成交均价与滑点（还原 12-31 TURBOUSDT 多笔成交）；
+// 2) 若 UserStream 稍晚于下单响应到达，晚到的 isEntry 成交事件也能回填真实均价与滑点（还原 12-31 POPCATUSDT）。
+func TestMarketEntryAvgPriceBackfillFromUserStream(t *testing.T) {
+	eng, st := newTestEngine(t)
+	nowMs := time.Now().UTC().UnixMilli()
+
+	// 场景 1：模拟 TURBOUSDT（参考价 0.0004959，4 笔真实成交 0.0005007~0.0005009，avgPrice=0.00050077）
+	cidTurbo := "bnx_turbo_market_1"
+	eng.posMu.Lock()
+	eng.pendingEntries[cidTurbo] = nil
+	eng.posMu.Unlock()
+
+	fills := []struct {
+		tid   string
+		qty   string
+		price string
+		cum   string
+		avg   string
+		fee   string
+	}{
+		{"528311327", "179315", "0.0005007", "179315", "0.0005007", "0.04489151"},
+		{"528311328", "179315", "0.0005008", "358630", "0.00050075", "0.04490047"},
+		{"528311329", "113818", "0.0005008", "472448", "0.00050076", "0.02850002"},
+		{"528311330", "31685", "0.0005009", "504133", "0.00050077", "0.0079355"},
+	}
+	for _, f := range fills {
+		eng.handleUserStreamEvent("acc_1", exchange.UserStreamEvent{
+			MarketType:      "FUTURES",
+			Symbol:          "TURBOUSDT",
+			ClientOrderID:   cidTurbo,
+			OrderID:         "10001",
+			TradeID:         f.tid,
+			OrderStatus:     "FILLED",
+			ExecutedQty:     decimal.RequireFromString(f.cum),
+			LastFilledQty:   decimal.RequireFromString(f.qty),
+			LastFilledPrice: decimal.RequireFromString(f.price),
+			AvgPrice:        decimal.RequireFromString(f.avg),
+			Commission:      decimal.RequireFromString(f.fee),
+			CommissionAsset: "USDT",
+			EventTimeMs:     nowMs,
+		})
+	}
+
+	tr := &accountTrader{
+		cfg: domain.BinanceAccount{ID: "acc_1", Name: "琦"},
+	}
+	strat := domain.Strategy{
+		ID:   "strat_4",
+		Name: "策略4",
+		Execution: domain.ExecutionConfig{
+			OrderType:  "MARKET",
+			MarginUSDT: decimal.NewFromInt(50),
+			MarginType: "CROSSED",
+			Leverage:   5,
+		},
+	}
+	rule := domain.SymbolRule{
+		Symbol:    "TURBOUSDT",
+		BaseAsset: "TURBO",
+		TickSize:  decimal.RequireFromString("0.0000001"),
+		StepSize:  decimal.NewFromInt(1),
+	}
+	intent := domain.OrderIntent{
+		IntentID:          "int_turbo",
+		AccountID:         "acc_1",
+		ClientOrderID:     cidTurbo,
+		Symbol:            "TURBOUSDT",
+		MarketType:        "FUTURES",
+		Side:              "LONG",
+		PlannedMarginUSDT: decimal.NewFromInt(50),
+		Leverage:          5,
+	}
+	// 币安合约市价单同步响应 avgPrice="0"
+	resp := exchange.OrderResponse{
+		OrderID:       "10001",
+		ClientOrderID: cidTurbo,
+		Symbol:        "TURBOUSDT",
+		Status:        "FILLED",
+		ExecutedQty:   decimal.RequireFromString("504133"),
+		AvgPrice:      decimal.Zero,
+	}
+	refPrice := decimal.RequireFromString("0.0004959")
+	eng.finalizeEntryResponse(context.Background(), "tr_turbo", tr, strat, domain.NormalizedEvent{
+		Venue:    "UPBIT",
+		EventUID: "EV_TURBO",
+	}, rule, intent, resp, refPrice, domain.TimingTrace{}, nil)
+
+	openPositions, err := st.ListAllOpenPositions()
+	if err != nil || len(openPositions) != 1 {
+		t.Fatalf("expected 1 open position, err=%v len=%d", err, len(openPositions))
+	}
+	got := openPositions[0]
+	wantAvg := decimal.RequireFromString("0.00050077")
+	if !got.EntryPrice.Equal(wantAvg) {
+		t.Fatalf("expected TURBO EntryPrice=%s from buffered UserStream, got %s", wantAvg, got.EntryPrice)
+	}
+	if !got.SlippagePct.GreaterThan(decimal.RequireFromString("0.9")) {
+		t.Fatalf("expected TURBO SlippagePct > 0.9%%, got %s%%", got.SlippagePct.StringFixed(3))
+	}
+
+	// 场景 2：模拟 POPCATUSDT（下单响应先到且 avgPrice=0 -> 暂回退 refPrice 0.03055；随后 UserStream 晚到携带 0.03095 -> 自动回填）
+	cidPopcat := "bnx_popcat_market_2"
+	eng.posMu.Lock()
+	eng.pendingEntries[cidPopcat] = nil
+	eng.posMu.Unlock()
+
+	intentPop := domain.OrderIntent{
+		IntentID:          "int_popcat",
+		AccountID:         "acc_1",
+		ClientOrderID:     cidPopcat,
+		Symbol:            "POPCATUSDT",
+		MarketType:        "SPOT",
+		Side:              "LONG",
+		PlannedMarginUSDT: decimal.NewFromInt(50),
+		Leverage:          1,
+	}
+	eng.finalizeEntryResponse(context.Background(), "tr_pop", tr, strat, domain.NormalizedEvent{
+		Venue:    "UPBIT",
+		EventUID: "EV_POPCAT",
+	}, domain.SymbolRule{Symbol: "POPCATUSDT", BaseAsset: "POPCAT"}, intentPop, exchange.OrderResponse{
+		OrderID:       "20002",
+		ClientOrderID: cidPopcat,
+		Symbol:        "POPCATUSDT",
+		Status:        "FILLED",
+		ExecutedQty:   decimal.RequireFromString("8183"),
+		AvgPrice:      decimal.Zero,
+	}, decimal.RequireFromString("0.03055"), domain.TimingTrace{}, nil)
+
+	// 晚到 UserStream 先推第 1 笔 PARTIALLY_FILLED (0.03080)，再推最终 FILLED (均价 0.03095)：
+	// 验证 PARTIALLY_FILLED 不会提前清除 entryPriceFallback，最终必须对齐至 FILLED 累计均价 0.03095
+	eng.handleUserStreamEvent("acc_1", exchange.UserStreamEvent{
+		MarketType:      "SPOT",
+		Symbol:          "POPCATUSDT",
+		ClientOrderID:   cidPopcat,
+		OrderID:         "20002",
+		TradeID:         "283899172",
+		OrderStatus:     "PARTIALLY_FILLED",
+		ExecutedQty:     decimal.RequireFromString("1626"),
+		LastFilledQty:   decimal.RequireFromString("1626"),
+		LastFilledPrice: decimal.RequireFromString("0.03080"),
+		AvgPrice:        decimal.RequireFromString("0.03080"),
+		Commission:      decimal.RequireFromString("0.0251"),
+		CommissionAsset: "USDT",
+		EventTimeMs:     nowMs,
+	})
+	eng.handleUserStreamEvent("acc_1", exchange.UserStreamEvent{
+		MarketType:      "SPOT",
+		Symbol:          "POPCATUSDT",
+		ClientOrderID:   cidPopcat,
+		OrderID:         "20002",
+		TradeID:         "283899174",
+		OrderStatus:     "FILLED",
+		ExecutedQty:     decimal.RequireFromString("8183"),
+		LastFilledQty:   decimal.RequireFromString("6557"),
+		LastFilledPrice: decimal.RequireFromString("0.03099"),
+		AvgPrice:        decimal.RequireFromString("0.03095"),
+		Commission:      decimal.RequireFromString("0.1015"),
+		CommissionAsset: "USDT",
+		EventTimeMs:     nowMs,
+	})
+
+	eng.posMu.RLock()
+	popID := eng.entryByCID[cidPopcat]
+	popPos := clonePosition(eng.openPos[popID])
+	_, stillPending := eng.entryPriceFallback[popID]
+	eng.posMu.RUnlock()
+
+	if !popPos.EntryPrice.Equal(decimal.RequireFromString("0.03095")) {
+		t.Fatalf("expected POPCAT EntryPrice backfilled to 0.03095, got %s", popPos.EntryPrice)
+	}
+	if !popPos.SlippagePct.GreaterThan(decimal.RequireFromString("1.3")) {
+		t.Fatalf("expected POPCAT SlippagePct > 1.3%%, got %s%%", popPos.SlippagePct.StringFixed(3))
+	}
+	if stillPending {
+		t.Fatal("expected entryPriceFallback cleared after FILLED backfill")
+	}
+}
+
 // TestPartialCloseKeepsOpenAndCrossDayPnLByFillTime 验证：
 // 1) 平仓单仅部分成交时绝不误标 CLOSED，剩余数量保留 OPEN 继续守护；全部成交后才标 CLOSED；
 // 2) 跨自然日持仓（昨日开仓扣费、今日分批止盈且未全平）按实际成交日精确统计今日净盈亏。

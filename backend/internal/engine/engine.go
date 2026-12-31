@@ -116,15 +116,16 @@ type Engine struct {
 	activeSourcesSig string
 	krProxyPool      *sources.KRProxyPool
 
-	posMu          sync.RWMutex
-	openPos        map[string]*domain.Position           // key: positionID (仅在 posMu 锁内读写)
-	openingSymbols map[string]bool                       // key: accountID|SYMBOL (并发发单防重开锁)
-	pendingEntries map[string][]exchange.UserStreamEvent // key: 发单前预登记的 entry clientOrderID -> 提前到达的用户流事件
-	entryByCID     map[string]string                     // key: entry clientOrderID -> positionID
-	exitByCID      map[string]string                     // key: exit clientOrderID -> positionID
-	closeByCID     map[string]string                     // key: close clientOrderID -> positionID
-	closeFilled    map[string]decimal.Decimal            // key: close clientOrderID -> 已扣减的累计成交量（防重试重复扣仓）
-	persistedHWM   map[string]decimal.Decimal            // key: positionID -> 最近一次落库的 HighWaterMarkPct
+	posMu              sync.RWMutex
+	openPos            map[string]*domain.Position           // key: positionID (仅在 posMu 锁内读写)
+	openingSymbols     map[string]bool                       // key: accountID|SYMBOL (并发发单防重开锁)
+	pendingEntries     map[string][]exchange.UserStreamEvent // key: 发单前预登记的 entry clientOrderID -> 提前到达的用户流事件
+	entryByCID         map[string]string                     // key: entry clientOrderID -> positionID
+	entryPriceFallback map[string]decimal.Decimal            // key: positionID -> 仅当开仓回退为 refPrice 时暂存，待晚到 UserStream 回填真实均价
+	exitByCID          map[string]string                     // key: exit clientOrderID -> positionID
+	closeByCID         map[string]string                     // key: close clientOrderID -> positionID
+	closeFilled        map[string]decimal.Decimal            // key: close clientOrderID -> 已扣减的累计成交量（防重试重复扣仓）
+	persistedHWM       map[string]decimal.Decimal            // key: positionID -> 最近一次落库的 HighWaterMarkPct
 	staleAlertAtMs atomic.Int64
 	extSyncBusy    atomic.Bool
 
@@ -151,14 +152,15 @@ func New(
 		notifier:   notify.NewNotifier(st, log),
 		rawCh:          make(chan domain.RawMessage, 256),
 		traders:        make(map[string]*accountTrader),
-		openPos:        make(map[string]*domain.Position),
-		openingSymbols: make(map[string]bool),
-		pendingEntries: make(map[string][]exchange.UserStreamEvent),
-		entryByCID:     make(map[string]string),
-		exitByCID:      make(map[string]string),
-		closeByCID:     make(map[string]string),
-		closeFilled:    make(map[string]decimal.Decimal),
-		persistedHWM:   make(map[string]decimal.Decimal),
+		openPos:            make(map[string]*domain.Position),
+		openingSymbols:     make(map[string]bool),
+		pendingEntries:     make(map[string][]exchange.UserStreamEvent),
+		entryByCID:         make(map[string]string),
+		entryPriceFallback: make(map[string]decimal.Decimal),
+		exitByCID:          make(map[string]string),
+		closeByCID:         make(map[string]string),
+		closeFilled:        make(map[string]decimal.Decimal),
+		persistedHWM:       make(map[string]decimal.Decimal),
 	}
 }
 
@@ -605,6 +607,9 @@ func (e *Engine) preSyncAccountLeverage(parent context.Context, tr *accountTrade
 }
 
 func (e *Engine) refreshAccountBalance(ctx context.Context, tr *accountTrader) {
+	if tr == nil || tr.rest == nil {
+		return
+	}
 	f, s, err := tr.rest.FetchBalances(ctx)
 	if err == nil {
 		tr.balMu.Lock()
@@ -1316,6 +1321,50 @@ func (e *Engine) synthesizeEntryFromBufferedStream(intent domain.OrderIntent) (e
 	return best, best.ExecutedQty.IsPositive()
 }
 
+// resolveEntryAvgPriceFromBuffered 从已缓冲的开仓 UserStream 成交事件中提取币安真实成交均价：
+// 优先取累计成交量最大的事件所带 AvgPrice (o.ap)，其次按唯一 TradeID 计算加权成交均价；
+// complete 表示缓冲事件累计成交量是否已覆盖 expectedQty（未覆盖完时仍允许后续 FILLED 事件校准最终均价）。
+func resolveEntryAvgPriceFromBuffered(buffered []exchange.UserStreamEvent, expectedQty decimal.Decimal) (decimal.Decimal, bool) {
+	bestAvg := decimal.Zero
+	bestCumQty := decimal.Zero
+	totalNotional := decimal.Zero
+	totalQty := decimal.Zero
+	hasFilledStatus := false
+	seenTrade := make(map[string]bool, len(buffered))
+
+	for _, bev := range buffered {
+		if bev.OrderStatus == "FILLED" {
+			hasFilledStatus = true
+		}
+		if bev.AvgPrice.IsPositive() {
+			if !bestAvg.IsPositive() || bev.ExecutedQty.GreaterThanOrEqual(bestCumQty) {
+				bestAvg = bev.AvgPrice
+				bestCumQty = bev.ExecutedQty
+			}
+		}
+		if !bev.LastFilledQty.IsPositive() || !bev.LastFilledPrice.IsPositive() {
+			continue
+		}
+		if bev.TradeID != "" {
+			if seenTrade[bev.TradeID] {
+				continue
+			}
+			seenTrade[bev.TradeID] = true
+		}
+		totalQty = totalQty.Add(bev.LastFilledQty)
+		totalNotional = totalNotional.Add(bev.LastFilledQty.Mul(bev.LastFilledPrice))
+	}
+	if bestAvg.IsPositive() {
+		complete := hasFilledStatus || (expectedQty.IsPositive() && bestCumQty.GreaterThanOrEqual(expectedQty))
+		return bestAvg, complete
+	}
+	if totalQty.IsPositive() {
+		complete := hasFilledStatus || (expectedQty.IsPositive() && totalQty.GreaterThanOrEqual(expectedQty))
+		return totalNotional.Div(totalQty).Round(10), complete
+	}
+	return decimal.Zero, false
+}
+
 func (e *Engine) finalizeEntryResponse(
 	ctx context.Context,
 	traceID string,
@@ -1342,13 +1391,16 @@ func (e *Engine) finalizeEntryResponse(
 		return
 	}
 
-	avgPrice := resp.AvgPrice
-	if !avgPrice.IsPositive() {
-		avgPrice = refPrice
-	}
-	slipPct := decimal.Zero
-	if refPrice.IsPositive() {
-		slipPct = avgPrice.Sub(refPrice).Abs().Div(refPrice).Mul(decimal.NewFromInt(100))
+	var posRiskEntry, posRiskLiq decimal.Decimal
+	if intent.MarketType == "FUTURES" && tr != nil && tr.rest != nil {
+		if _, ep, liq, _, err := tr.rest.FetchFuturesPositionRisk(ctx, rule.Symbol, intent.Side); err == nil {
+			if ep.IsPositive() {
+				posRiskEntry = ep
+			}
+			if liq.IsPositive() {
+				posRiskLiq = liq
+			}
+		}
 	}
 
 	nowMs := time.Now().UTC().UnixMilli()
@@ -1377,21 +1429,13 @@ func (e *Engine) finalizeEntryResponse(
 		MarginType:       marginType,
 		MarginUSDT:       intent.PlannedMarginUSDT,
 		Leverage:         intent.Leverage,
-		EntryPrice:       avgPrice,
 		EntryQty:         resp.ExecutedQty,
 		RemainingQty:     resp.ExecutedQty,
-		MarkPrice:        avgPrice,
+		LiquidationPrice: posRiskLiq,
 		OrderState:       finalState,
 		Status:           "OPEN",
 		OpenedAtMs:       nowMs,
-		SlippagePct:      slipPct,
 		Timing:           trace,
-	}
-
-	if intent.MarketType == "FUTURES" {
-		if _, liq, _, err := tr.rest.FetchFuturesPositionRisk(ctx, rule.Symbol, intent.Side); err == nil && liq.IsPositive() {
-			pos.LiquidationPrice = liq
-		}
 	}
 
 	e.posMu.Lock()
@@ -1413,9 +1457,42 @@ func (e *Engine) finalizeEntryResponse(
 			pos.FeeUSDT = pos.FeeUSDT.Add(bev.Commission)
 		}
 	}
+
+	// 真实成交均价优先级（修复币安合约 MARKET 同步回包 avgPrice="0" 导致滑点=0%、止盈价偏低与盈亏虚高）：
+	// 1) 下单响应自带 resp.AvgPrice；
+	// 2) 同毫秒已完整到达的本单 UserStream 成交均价（精确单笔隔离）；
+	// 3) 刚才同步查到的 /fapi/v2/positionRisk entryPrice（0 额外延迟）；
+	// 4) 部分到达的缓冲均价或 refPrice 兜底，并标记 needLateBackfill 待最终 FILLED 用户流回报校准。
+	avgPrice := resp.AvgPrice
+	needLateBackfill := false
+	if !avgPrice.IsPositive() {
+		bufAvg, bufComplete := resolveEntryAvgPriceFromBuffered(buffered, resp.ExecutedQty)
+		if bufAvg.IsPositive() && bufComplete {
+			avgPrice = bufAvg
+		} else if posRiskEntry.IsPositive() {
+			avgPrice = posRiskEntry
+		} else if bufAvg.IsPositive() {
+			avgPrice = bufAvg
+			needLateBackfill = true
+		} else {
+			avgPrice = refPrice
+			needLateBackfill = true
+		}
+	}
+	slipPct := decimal.Zero
+	if refPrice.IsPositive() && avgPrice.IsPositive() {
+		slipPct = avgPrice.Sub(refPrice).Abs().Div(refPrice).Mul(decimal.NewFromInt(100))
+	}
+	pos.EntryPrice = avgPrice
+	pos.MarkPrice = avgPrice
+	pos.SlippagePct = slipPct
+
 	e.openPos[pos.ID] = pos
 	if intent.ClientOrderID != "" {
 		e.entryByCID[intent.ClientOrderID] = pos.ID
+	}
+	if needLateBackfill {
+		e.entryPriceFallback[pos.ID] = refPrice
 	}
 	e.persistedHWM[pos.ID] = decimal.Zero
 	posSnap := clonePosition(pos)
@@ -1708,7 +1785,7 @@ func (e *Engine) handleUserStreamEvent(accountID string, ev exchange.UserStreamE
 		return
 	}
 
-	// 3. 开仓成交回报：幂等落库成交明细并累计开仓 USDT 手续费
+	// 3. 开仓成交回报：幂等落库成交明细、累计开仓 USDT 手续费，并在开仓价曾回退为 refPrice 时补填真实成交均价
 	if isEntry {
 		if ev.LastFilledQty.IsPositive() {
 			inserted, _ := e.store.InsertOrderFillSync(domain.OrderFill{
@@ -1724,18 +1801,39 @@ func (e *Engine) handleUserStreamEvent(accountID string, ev exchange.UserStreamE
 				IsExit:          false,
 				FilledAtMs:      fillTs,
 			})
-			if inserted && ev.Commission.IsPositive() && strings.EqualFold(ev.CommissionAsset, "USDT") {
-				var snap *domain.Position
-				e.posMu.Lock()
-				if cur := e.openPos[posID]; cur != nil {
+			var snap *domain.Position
+			e.posMu.Lock()
+			if cur := e.openPos[posID]; cur != nil {
+				changed := false
+				if inserted && ev.Commission.IsPositive() && strings.EqualFold(ev.CommissionAsset, "USDT") {
 					cur.FeeUSDT = cur.FeeUSDT.Add(ev.Commission)
+					changed = true
+				}
+				if fallbackRef, pending := e.entryPriceFallback[posID]; pending && cur.RemainingQty.Equal(cur.EntryQty) {
+					realAvg := ev.AvgPrice
+					if !realAvg.IsPositive() {
+						realAvg = ev.LastFilledPrice
+					}
+					if realAvg.IsPositive() {
+						cur.EntryPrice = realAvg
+						if fallbackRef.IsPositive() {
+							cur.SlippagePct = realAvg.Sub(fallbackRef).Abs().Div(fallbackRef).Mul(decimal.NewFromInt(100))
+						}
+						if ev.OrderStatus == "FILLED" || (cur.EntryQty.IsPositive() && ev.ExecutedQty.GreaterThanOrEqual(cur.EntryQty)) {
+							delete(e.entryPriceFallback, posID)
+						}
+						changed = true
+					}
+				}
+				if changed {
 					cp := clonePosition(cur)
 					snap = &cp
 				}
-				e.posMu.Unlock()
-				if snap != nil {
-					_ = e.store.UpsertPositionSync(snap)
-				}
+			}
+			e.posMu.Unlock()
+			if snap != nil {
+				_ = e.store.UpsertPositionSync(snap)
+				e.emitUpdate("position", snap)
 			}
 		}
 		return
@@ -1821,6 +1919,7 @@ func (e *Engine) handleUserStreamEvent(accountID string, ev exchange.UserStreamE
 		cur.RemainingQty = decimal.Zero
 		cur.Status = "CLOSED"
 		cur.ClosedAtMs = time.Now().UTC().UnixMilli()
+		e.cleanupClosedPositionMapsLocked(cur)
 		delete(e.openPos, cur.ID)
 		closedNow = true
 	}
@@ -1887,6 +1986,7 @@ func (e *Engine) cleanupClosedPositionMapsLocked(pos *domain.Position) {
 		return
 	}
 	delete(e.persistedHWM, pos.ID)
+	delete(e.entryPriceFallback, pos.ID)
 	for cid, pid := range e.entryByCID {
 		if pid == pos.ID {
 			delete(e.entryByCID, cid)
@@ -2470,6 +2570,7 @@ func (e *Engine) applyCloseOrderExecution(posID, cid string, resp exchange.Order
 		live.Status = "CLOSED"
 		live.CloseClientOrderID = ""
 		live.ClosedAtMs = nowMs
+		e.cleanupClosedPositionMapsLocked(live)
 		delete(e.openPos, posID)
 		closed = true
 	} else {
@@ -2759,6 +2860,13 @@ func (e *Engine) ForceClosePosition(ctx context.Context, posID, reasonType, reas
 			return err
 		}
 		resp = qResp
+	} else if resp.ExecutedQty.IsPositive() && !resp.AvgPrice.IsPositive() && tr.rest != nil {
+		// 币安合约 WS 市价平仓同步响应常返回 avgPrice="0"，查一次 REST 订单补齐精确平仓成交均价用于盈亏记账
+		qCtx, qCancel := context.WithTimeout(ctx, 2*time.Second)
+		if qResp, qErr := tr.rest.QueryOrder(qCtx, posSnap.MarketType, posSnap.Symbol, cid); qErr == nil && qResp.AvgPrice.IsPositive() {
+			resp.AvgPrice = qResp.AvgPrice
+		}
+		qCancel()
 	}
 
 	closed, finalPos := e.applyCloseOrderExecution(posID, cid, resp, posSnap.MarkPrice)

@@ -500,25 +500,26 @@ func (b *BinanceREST) FetchSpotAssetBalances(ctx context.Context) (map[string]Sp
 	return out, nil
 }
 
-// FetchFuturesPositionRisk 获取当前合约强平价与实际持仓数量（兼容单向 BOTH 与双向 LONG/SHORT 精确匹配）。
-func (b *BinanceREST) FetchFuturesPositionRisk(ctx context.Context, symbol, expectedSide string) (amt, liqPrice, markPrice decimal.Decimal, err error) {
+// FetchFuturesPositionRisk 获取当前合约实际持仓数量、开仓均价、强平价与标记价（兼容单向 BOTH 与双向 LONG/SHORT 精确匹配）。
+func (b *BinanceREST) FetchFuturesPositionRisk(ctx context.Context, symbol, expectedSide string) (amt, entryPrice, liqPrice, markPrice decimal.Decimal, err error) {
 	params := map[string]string{}
 	if symbol != "" {
 		params["symbol"] = symbol
 	}
 	body, err := b.doSigned(ctx, http.MethodGet, binanceFuturesBase, "/fapi/v2/positionRisk", params)
 	if err != nil {
-		return decimal.Zero, decimal.Zero, decimal.Zero, err
+		return decimal.Zero, decimal.Zero, decimal.Zero, decimal.Zero, err
 	}
 	var rows []struct {
 		Symbol           string `json:"symbol"`
 		PositionSide     string `json:"positionSide"`
 		PositionAmt      string `json:"positionAmt"`
+		EntryPrice       string `json:"entryPrice"`
 		LiquidationPrice string `json:"liquidationPrice"`
 		MarkPrice        string `json:"markPrice"`
 	}
 	if err := json.Unmarshal(body, &rows); err != nil {
-		return decimal.Zero, decimal.Zero, decimal.Zero, err
+		return decimal.Zero, decimal.Zero, decimal.Zero, decimal.Zero, err
 	}
 	for _, r := range rows {
 		if symbol != "" && r.Symbol != symbol {
@@ -528,14 +529,15 @@ func (b *BinanceREST) FetchFuturesPositionRisk(ctx context.Context, symbol, expe
 			continue
 		}
 		a, _ := decimal.NewFromString(r.PositionAmt)
+		ep, _ := decimal.NewFromString(r.EntryPrice)
 		lp, _ := decimal.NewFromString(r.LiquidationPrice)
 		mp, _ := decimal.NewFromString(r.MarkPrice)
 		if !a.IsZero() {
-			return a, lp, mp, nil
+			return a, ep, lp, mp, nil
 		}
-		amt, liqPrice, markPrice = a, lp, mp
+		amt, entryPrice, liqPrice, markPrice = a, ep, lp, mp
 	}
-	return amt, liqPrice, markPrice, nil
+	return amt, entryPrice, liqPrice, markPrice, nil
 }
 
 // OrderResponse 统一币安下单/查单响应结构。
