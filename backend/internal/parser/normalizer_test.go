@@ -160,7 +160,7 @@ func TestNormalize_UpbitListingsAndDelistings(t *testing.T) {
 		}
 	}
 
-	// 2. Upbit 多币上新（标题带统一市场）
+	// 2. Upbit 多币上新（标题带统一市场：覆盖韩文括号、裸大写紧贴市场括号、韩英混排、英文标题）
 	evMultiTitle := Normalize(domain.RawMessage{
 		Source:      "upbit_rest",
 		VenueHint:   "UPBIT",
@@ -176,6 +176,82 @@ func TestNormalize_UpbitListingsAndDelistings(t *testing.T) {
 		if ev.EventType != domain.EventListing || !equalStrings(ev.QuoteMarkets, []string{"BTC", "USDT"}) {
 			t.Fatalf("Upbit 多币标题市场解析错误: %+v", ev)
 		}
+	}
+
+	// 2.1 回归防护：多币共享末尾括号市场（如 "AAA, BBB (BTC, USDT 마켓)" / 混排 / 英文标题）绝不能被 reMultiLineKo 截胡漏掉前面的币种，
+	// 同时 "STEPN(GMT)" / "IO.NET(IO)" 绝不能把项目名当成额外币种
+	sharedMarketMultiCases := []struct {
+		title   string
+		assets  []string
+		markets []string
+	}{
+		{"마그마파이낸스(MAGMA), 프랙스(FRAX) 신규 거래지원 안내 (BTC, USDT 마켓)", []string{"MAGMA", "FRAX"}, []string{"BTC", "USDT"}},
+		{"마그마파이낸스(MAGMA), 프랙스(FRAX) (BTC, USDT 마켓) 신규 거래지원 안내", []string{"MAGMA", "FRAX"}, []string{"BTC", "USDT"}},
+		{"마그마파이낸스(MAGMA), FRAX (BTC, USDT 마켓) 신규 거래지원 안내", []string{"MAGMA", "FRAX"}, []string{"BTC", "USDT"}},
+		{"AAA, BBB (BTC, USDT 마켓) 신규 거래지원 안내", []string{"AAA", "BBB"}, []string{"BTC", "USDT"}},
+		{"AAA, BBB 신규 거래지원 안내 (KRW, USDT 마켓)", []string{"AAA", "BBB"}, []string{"KRW", "USDT"}},
+		{"Market Support for MAGMA, FRAX (BTC, USDT Market)", []string{"MAGMA", "FRAX"}, []string{"BTC", "USDT"}},
+		{"STEPN(GMT), IO.NET(IO) 신규 거래지원 안내 (BTC, USDT 마켓)", []string{"GMT", "IO"}, []string{"BTC", "USDT"}},
+	}
+	for _, tc := range sharedMarketMultiCases {
+		evs := Normalize(domain.RawMessage{
+			Source:      "upbit_rest",
+			VenueHint:   "UPBIT",
+			EventStatus: "CREATED",
+			Title:       tc.title,
+			PublishedAt: now,
+			ReceivedAt:  now,
+		})
+		if len(evs) != len(tc.assets) {
+			t.Fatalf("多币共享市场 %q 期望 %v，实际: %+v", tc.title, tc.assets, evs)
+		}
+		for i, wantAsset := range tc.assets {
+			if evs[i].EventType != domain.EventListing || evs[i].Asset != wantAsset || !equalStrings(evs[i].QuoteMarkets, tc.markets) {
+				t.Fatalf("多币共享市场 %q 第 %d 项期望 %s %v，实际: %+v", tc.title, i, wantAsset, tc.markets, evs[i])
+			}
+		}
+	}
+
+	// 2.2 真正的多币种逐币独立标注市场格式（每个币种各自携带市场括号）仍须精准独立拆分
+	evPerCoinText := Normalize(domain.RawMessage{
+		Source:      "upbit_rest",
+		VenueHint:   "UPBIT",
+		EventStatus: "CREATED",
+		Title:       "[거래] 신규 디지털 자산 거래지원 안내 (AAA, BBB)",
+		Body:        "지원 마켓: AAA (KRW), BBB (KRW, USDT, BTC)",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evPerCoinText) != 2 ||
+		evPerCoinText[0].Asset != "AAA" || !equalStrings(evPerCoinText[0].QuoteMarkets, []string{"KRW"}) ||
+		evPerCoinText[1].Asset != "BBB" || !equalStrings(evPerCoinText[1].QuoteMarkets, []string{"BTC", "KRW", "USDT"}) {
+		t.Fatalf("逐币独立标注市场拆分错误: %+v", evPerCoinText)
+	}
+	evPerCoinTitle := Normalize(domain.RawMessage{
+		Source:      "upbit_rest",
+		VenueHint:   "UPBIT",
+		EventStatus: "CREATED",
+		Title:       "오로치네트워크(ON) (KRW, USDT 마켓), 이온(AEON) (BTC, USDT 마켓) 신규 거래지원 안내",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evPerCoinTitle) != 2 ||
+		evPerCoinTitle[0].Asset != "ON" || !equalStrings(evPerCoinTitle[0].QuoteMarkets, []string{"KRW", "USDT"}) ||
+		evPerCoinTitle[1].Asset != "AEON" || !equalStrings(evPerCoinTitle[1].QuoteMarkets, []string{"BTC", "USDT"}) {
+		t.Fatalf("标题内逐币独立市场拆分错误: %+v", evPerCoinTitle)
+	}
+	evPerCoinBareTitle := Normalize(domain.RawMessage{
+		Source:      "upbit_rest",
+		VenueHint:   "UPBIT",
+		EventStatus: "CREATED",
+		Title:       "AAA (KRW, USDT 마켓), BBB (BTC, USDT 마켓) 신규 거래지원 안내",
+		PublishedAt: now,
+		ReceivedAt:  now,
+	})
+	if len(evPerCoinBareTitle) != 2 ||
+		evPerCoinBareTitle[0].Asset != "AAA" || !equalStrings(evPerCoinBareTitle[0].QuoteMarkets, []string{"KRW", "USDT"}) ||
+		evPerCoinBareTitle[1].Asset != "BBB" || !equalStrings(evPerCoinBareTitle[1].QuoteMarkets, []string{"BTC", "USDT"}) {
+		t.Fatalf("裸大写标题内逐币独立市场拆分错误: %+v", evPerCoinBareTitle)
 	}
 
 	// 3. Upbit 多币上新（标题无市场 + 官方正文 HTML <table> 表格，附带参考价表干扰项与 (ON) 特殊币种名）

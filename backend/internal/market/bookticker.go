@@ -222,6 +222,8 @@ func (h *BookTickerHub) seedPrices(ctx context.Context, marketType, seedURL stri
 	h.applyUpdates(marketType, updates, nowMs, true)
 }
 
+const minStableStreamSession = 10 * time.Second
+
 func (h *BookTickerHub) runStream(ctx context.Context, marketType, wsURL string, allowed map[string]struct{}) {
 	mktLabel := "合约"
 	if marketType == "SPOT" {
@@ -234,14 +236,14 @@ func (h *BookTickerHub) runStream(ctx context.Context, marketType, wsURL string,
 		if ctx.Err() != nil {
 			return
 		}
-		wasConfirmed, err := h.dialAndRead(ctx, marketType, wsURL, allowed, reconnecting)
+		wasStable, err := h.dialAndRead(ctx, marketType, wsURL, allowed, reconnecting)
 		if ctx.Err() != nil {
 			return
 		}
-		if wasConfirmed {
-			// 本次连接曾稳定在线，重置退避为 1 秒实现秒级重连
+		reconnecting = true
+		if wasStable {
+			// 仅当本次连接曾稳定在线 >=10s 时重置退避为 1 秒；闪断 (<10s) 则继续指数退避防重连风暴
 			backoff = time.Second
-			reconnecting = true
 		}
 		h.setStreamErr(marketType, fmt.Sprintf("%s: %v", marketType, err))
 		h.log.Warn("行情", "", "币安%s全市场行情流断开 (%v)，%s 后自动重连", mktLabel, err, backoff)
@@ -278,11 +280,13 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 
 	// 仅在收到首帧有效行情后才置为在线，杜绝握手假绿灯
 	confirmed := false
+	var confirmedAt time.Time
 	markConfirmed := func() {
 		if confirmed {
 			return
 		}
 		confirmed = true
+		confirmedAt = time.Now()
 		if marketType == "SPOT" {
 			h.spotConnected.Store(true)
 		} else {
@@ -312,7 +316,7 @@ func (h *BookTickerHub) dialAndRead(ctx context.Context, marketType, wsURL strin
 		_ = conn.SetReadDeadline(time.Now().Add(miniTickerReadTimeout))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			return confirmed, err
+			return confirmed && time.Since(confirmedAt) >= minStableStreamSession, err
 		}
 		nowMs := time.Now().UTC().UnixMilli()
 		n, err := h.applyMiniTickerFrame(marketType, data, allowed, nowMs)

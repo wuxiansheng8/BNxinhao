@@ -82,6 +82,8 @@ func (b *BinanceAnnouncementWS) Status() domain.SourceHealth {
 	}
 }
 
+const minStableAnnWSSession = 10 * time.Second
+
 func (b *BinanceAnnouncementWS) Start(ctx context.Context, out chan<- domain.RawMessage) error {
 	if !b.enabled || b.apiKey == "" || b.apiSecret == "" {
 		return nil
@@ -91,7 +93,7 @@ func (b *BinanceAnnouncementWS) Start(ctx context.Context, out chan<- domain.Raw
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		wasConnected, err := b.runSession(ctx, out)
+		wasStable, err := b.runSession(ctx, out)
 		b.mu.Lock()
 		b.connected = false
 		if err != nil && ctx.Err() == nil {
@@ -101,8 +103,8 @@ func (b *BinanceAnnouncementWS) Start(ctx context.Context, out chan<- domain.Raw
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if wasConnected {
-			// 本次连接曾稳定在线，重置退避为 1 秒实现秒级重连，避免长期运行后退避卡在 32 秒漏公告
+		if wasStable {
+			// 仅当本次连接曾稳定在线 >=10s 时重置退避为 1 秒；握手后 <10s 闪断则继续指数退避防重连风暴
 			backoff = time.Second
 		}
 		b.log.Warn("公告", "", "币安官方公告 WS 断开 (%v)，%s 后重连", err, backoff)
@@ -150,6 +152,7 @@ func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domai
 	sessionCtx, sessionCancel := context.WithTimeout(ctx, 23*time.Hour+30*time.Minute)
 	defer sessionCancel()
 
+	connectedAt := time.Now()
 	b.mu.Lock()
 	b.connected = true
 	b.lastErr = ""
@@ -199,7 +202,7 @@ func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domai
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
-			return true, err
+			return time.Since(connectedAt) >= minStableAnnWSSession, err
 		}
 		recvAt := time.Now()
 		var env binanceAnnEnvelope
@@ -236,7 +239,7 @@ func (b *BinanceAnnouncementWS) runSession(ctx context.Context, out chan<- domai
 			ReceivedAt:      recvAt,
 		}:
 		case <-ctx.Done():
-			return true, ctx.Err()
+			return time.Since(connectedAt) >= minStableAnnWSSession, ctx.Err()
 		}
 	}
 }

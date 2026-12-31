@@ -156,6 +156,8 @@ func (w *wsClient) status(label string) domain.SourceHealth {
 	}
 }
 
+const minStableWSSession = 10 * time.Second
+
 func (w *wsClient) runLoop(ctx context.Context) {
 	backoff := time.Second
 	for {
@@ -175,7 +177,7 @@ func (w *wsClient) runLoop(ctx context.Context) {
 			continue
 		}
 
-		wasConnected, err := w.runSession(ctx)
+		wasStable, err := w.runSession(ctx)
 		w.stateMu.Lock()
 		w.connected = false
 		if err != nil && ctx.Err() == nil {
@@ -185,8 +187,8 @@ func (w *wsClient) runLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if wasConnected {
-			// 本次连接曾成功在线（如 23 小时例行轮换），重置退避为 1 秒实现秒级重连，消除 32 秒空窗期
+		if wasStable {
+			// 仅当本次会话曾稳定在线 >=10s（如 23 小时例行轮换）时重置退避为 1s；握手后 <10s 闪断则走指数退避防重连风暴
 			backoff = time.Second
 		}
 		w.log.Warn("交易", "", "%s%s WS 连接断开 (%v)，%s 后重连", w.accountPrefix(), w.marketType, err, backoff)
@@ -300,6 +302,7 @@ func (w *wsClient) runSession(ctx context.Context) (bool, error) {
 		}
 	}
 
+	connectedAt := time.Now()
 	w.stateMu.Lock()
 	w.connected = true
 	w.lastErr = ""
@@ -312,9 +315,9 @@ func (w *wsClient) runSession(ctx context.Context) (bool, error) {
 	for {
 		select {
 		case <-sCtx.Done():
-			return true, sCtx.Err()
+			return time.Since(connectedAt) >= minStableWSSession, sCtx.Err()
 		case err := <-readErrCh:
-			return true, err
+			return time.Since(connectedAt) >= minStableWSSession, err
 		case <-pingTicker.C:
 			w.connMu.Lock()
 			pongMu.Lock()
@@ -323,7 +326,7 @@ func (w *wsClient) runSession(ctx context.Context) (bool, error) {
 			pongMu.Unlock()
 			w.connMu.Unlock()
 			if err != nil {
-				return true, err
+				return time.Since(connectedAt) >= minStableWSSession, err
 			}
 		}
 	}

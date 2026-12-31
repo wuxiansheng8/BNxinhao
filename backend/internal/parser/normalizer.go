@@ -11,23 +11,36 @@ import (
 )
 
 var (
-	reParensTicker = regexp.MustCompile(`\(([A-Z0-9]{2,15})\)`)
-	rePairQuote    = regexp.MustCompile(`\b([A-Z0-9]{2,15})/(USDT|BTC|ETH|KRW|TRY|BRL|FDUSD|USDC|BNB|EUR|UAH)\b`)
-	reFuturesPair  = regexp.MustCompile(`\b([A-Z0-9]{2,15})(?:USDT|USDC)\b`)
-	reMarketsWord  = regexp.MustCompile(`\b(KRW|USDT|BTC|ETH)\b`)
-	reMultiLineKo  = regexp.MustCompile(`(?i)([A-Z0-9]{2,15})\s*\(([^)]*(?:KRW|USDT|BTC|ETH)[^)]*)\)`)
-	reWillListEn   = regexp.MustCompile(`(?i)(?:will\s+list|new\s+cryptocurrency\s+listing|market\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
-	reWillDelistEn = regexp.MustCompile(`(?i)(?:will\s+delist|notice\s+of\s+delisting|removal\s+of\s+trading\s+pairs|will\s+remove|termination\s+of\s+trading\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
-	reUpperToken   = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,14})\b`)
-	reClauseSplit      = regexp.MustCompile(`[;.\r\n]+`)
-	reKoWarnCommaStrip = regexp.MustCompile(`^.*?(?:거래\s*유의|투자\s*유의|유의\s*촉구)[^,]*,\s*`)
-	reHTMLTable    = regexp.MustCompile(`(?is)<table\b[^>]*>(.*?)</table>`)
-	reHTMLTableRow = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
-	reHTMLTableTD  = regexp.MustCompile(`(?is)<td\b[^>]*>(.*?)</td>`)
-	reHTMLTagStrip = regexp.MustCompile(`<[^>]+>`)
+	reParensTicker       = regexp.MustCompile(`\(([A-Z0-9]{2,15})\)`)
+	reParensTickerList   = regexp.MustCompile(`\(([A-Z0-9]{2,15}(?:\s*,\s*[A-Z0-9]{2,15})+)\)`)
+	reExactBareTicker    = regexp.MustCompile(`^[A-Z0-9]{2,15}$`)
+	reLeadingBracketTag  = regexp.MustCompile(`^(?:\[[^\]]+\]\s*)+`)
+	reKoMktParens        = regexp.MustCompile(`(?i)\([^)]*(?:\b(?:KRW|BTC|USDT|ETH)\b|(?:원화|한화|테더)\s*마켓)[^)]*\)`)
+	reTrailingKoMktLabel = regexp.MustCompile(`(?i)(?:[\s(]+(?:KRW|BTC|USDT|ETH|원화|한화|테더)(?:[\s,/]+(?:KRW|BTC|USDT|ETH|원화|한화|테더))*\s*(?:마켓|market)?\)?\s*)+$`)
+	rePairQuote          = regexp.MustCompile(`\b([A-Z0-9]{2,15})/(USDT|BTC|ETH|KRW|TRY|BRL|FDUSD|USDC|BNB|EUR|UAH)\b`)
+	reFuturesPair        = regexp.MustCompile(`\b([A-Z0-9]{2,15})(?:USDT|USDC)\b`)
+	reMarketsWord        = regexp.MustCompile(`\b(KRW|USDT|BTC|ETH)\b`)
+	reMultiLineKo        = regexp.MustCompile(`\b([A-Z0-9]{2,15})(\))?\s*\(([^)]*(?i:\b(?:KRW|USDT|BTC|ETH)\b)[^)]*)\)`)
+	reWillListEn         = regexp.MustCompile(`(?i)(?:will\s+list|new\s+cryptocurrency\s+listing|market\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
+	reWillDelistEn       = regexp.MustCompile(`(?i)(?:will\s+delist|notice\s+of\s+delisting|removal\s+of\s+trading\s+pairs|will\s+remove|termination\s+of\s+trading\s+support\s+for)\s+([A-Z0-9,\s()/-]+)`)
+	reUpperToken         = regexp.MustCompile(`\b([A-Z][A-Z0-9]{1,14})\b`)
+	reClauseSplit        = regexp.MustCompile(`[;.\r\n]+`)
+	reKoWarnCommaStrip   = regexp.MustCompile(`^.*?(?:거래\s*유의|투자\s*유의|유의\s*촉구)[^,]*,\s*`)
+	reHTMLTable          = regexp.MustCompile(`(?is)<table\b[^>]*>(.*?)</table>`)
+	reHTMLTableRow       = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
+	reHTMLTableTD        = regexp.MustCompile(`(?is)<td\b[^>]*>(.*?)</td>`)
+	reHTMLTagStrip       = regexp.MustCompile(`<[^>]+>`)
 )
 
-// hardStopWords 即使出现在括号内也绝不是代币 Ticker 的词（计价币、时区、交易所名等）
+var koEventAnchors = []string{
+	"신규 거래지원", "신규거래지원",
+	"디지털 자산 추가", "디지털자산 추가",
+	"마켓 추가", "마켓추가",
+	"거래지원 종료", "거래지원종료",
+	"상장폐지",
+}
+
+// hardStopWords 即使出现在括号内也绝不是代币 Ticker 的词（计价币、时区、交易所名、链标准等）
 var hardStopWords = map[string]bool{
 	"KRW": true, "USDT": true, "BTC": true, "ETH": true, "USD": true, "UAH": true,
 	"UTC": true, "KST": true, "AM": true, "PM": true,
@@ -35,7 +48,7 @@ var hardStopWords = map[string]bool{
 	"UPBIT": true, "BINANCE": true, "BITHUMB": true, "MARKET": true, "MARKETS": true,
 	"TRADING": true, "PAIR": true, "PAIRS": true, "ALPHA": true, "MARGIN": true,
 	"LOAN": true, "LOANS": true, "EARN": true, "SEED": true, "TAG": true,
-	"NOTICE": true, "SUPPORT": true,
+	"NOTICE": true, "SUPPORT": true, "ERC20": true, "TRC20": true, "BEP20": true,
 }
 
 // stopWords 仅用于无括号英文标题切词兜底，防止把英文介词/动词当成币种；
@@ -280,16 +293,31 @@ func extractPerAssetMarkets(title, body string, evType domain.EventType, targetT
 		}
 	}
 
-	// 1. 优先尝试匹配多币种显式对应格式，例如 "XYZ (KRW, USDT), ABC (KRW)"
-	if matches := reMultiLineKo.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
+	assets := extractAssets(title, body, evType, targetType)
+	titleMarkets := extractGlobalMarkets(title)
+
+	// 1. 尝试匹配多币种显式逐币对应市场格式，例如 "XYZ (KRW, USDT), ABC (KRW)"。
+	// 防护约束：
+	//   a) 必须匹配到 >= 2 个独立币种各自携带市场括号（防止 "AAA, BBB (BTC, USDT 마켓)" 仅匹配末尾 BBB 而漏掉 AAA）；
+	//   b) 不得漏掉 extractAssets 已识别出的任何币种；
+	//   c) 若标题本身已写明市场，仅在标题内判定逐币映射，防止正文噪声覆盖标题市场。
+	multiScanText := combined
+	if len(titleMarkets) > 0 {
+		multiScanText = title
+	}
+	if matches := reMultiLineKo.FindAllStringSubmatch(multiScanText, -1); len(matches) >= 2 {
 		seen := make(map[string]map[string]bool)
 		order := make([]string, 0)
 		for _, m := range matches {
 			asset := strings.ToUpper(strings.TrimSpace(m[1]))
-			if isStopWord(asset, false) {
+			fromParens := m[2] == ")"
+			if isStopWord(asset, fromParens) || !hasLetter(asset) {
 				continue
 			}
-			mkts := extractGlobalMarkets(m[2])
+			mkts := extractGlobalMarkets(m[3])
+			if len(mkts) == 0 {
+				continue
+			}
 			if _, ok := seen[asset]; !ok {
 				seen[asset] = make(map[string]bool)
 				order = append(order, asset)
@@ -298,7 +326,14 @@ func extractPerAssetMarkets(title, body string, evType domain.EventType, targetT
 				seen[asset][mk] = true
 			}
 		}
-		if len(order) > 0 {
+		allCovered := true
+		for _, a := range assets {
+			if _, ok := seen[a]; !ok {
+				allCovered = false
+				break
+			}
+		}
+		if len(order) >= 2 && allCovered {
 			res := make([]assetMarket, 0, len(order))
 			for _, a := range order {
 				mkList := make([]string, 0, len(seen[a]))
@@ -313,13 +348,12 @@ func extractPerAssetMarkets(title, body string, evType domain.EventType, targetT
 	}
 
 	// 2. 提取单/多币种
-	assets := extractAssets(title, body, evType, targetType)
 	if len(assets) == 0 {
 		return nil
 	}
 
 	// 2.1 标题优先原则：若标题已明确写明计价市场，直接只采信标题市场，避免正文噪声污染
-	if titleMarkets := extractGlobalMarkets(title); len(titleMarkets) > 0 {
+	if len(titleMarkets) > 0 {
 		res := make([]assetMarket, 0, len(assets))
 		for _, a := range assets {
 			res = append(res, assetMarket{Asset: a, Markets: titleMarkets})
@@ -458,9 +492,18 @@ func extractAssets(title, body string, evType domain.EventType, targetType strin
 		extractTitle = reKoWarnCommaStrip.ReplaceAllString(extractTitle, "")
 	}
 
-	// 括号内的 Ticker，如 "Binance Will List XYZ (XYZ)" 或 "낫코인(NOT), 오로치네트워크(ON)"
+	// 韩文标题主语区逐段提取：按原始顺序同时兼容「한글명(TICKER)」与裸大写「AAA, BBB (BTC, USDT 마켓)」，
+	// 若某段已含括号 Ticker（如 "STEPN(GMT)"、"IO.NET(IO)"）则只取括号内 Ticker，绝不误提项目名。
+	extractKoSubjectAssets(extractTitle, add)
+
+	// 括号内的单个或多个逗号分隔 Ticker，如 "Binance Will List XYZ (XYZ)"、"낫코인(NOT)"、"신규 거래지원 안내 (AAA, BBB)"
 	for _, m := range reParensTicker.FindAllStringSubmatch(extractTitle, -1) {
 		add(m[1], true)
+	}
+	for _, m := range reParensTickerList.FindAllStringSubmatch(extractTitle, -1) {
+		for _, part := range strings.Split(m[1], ",") {
+			add(part, false)
+		}
 	}
 	// 交易对如 ABC/USDT 或 ABCUSDT
 	for _, m := range rePairQuote.FindAllStringSubmatch(extractTitle, -1) {
@@ -507,6 +550,40 @@ func extractAssets(title, body string, evType domain.EventType, targetType strin
 		}
 	}
 	return out
+}
+
+func extractKoSubjectAssets(extractTitle string, add func(sym string, fromParens bool)) {
+	cutIdx := -1
+	for _, anchor := range koEventAnchors {
+		if idx := strings.Index(extractTitle, anchor); idx > 0 && (cutIdx == -1 || idx < cutIdx) {
+			cutIdx = idx
+		}
+	}
+	if cutIdx <= 0 {
+		return
+	}
+	prefix := strings.TrimSpace(extractTitle[:cutIdx])
+	prefix = strings.TrimSpace(reLeadingBracketTag.ReplaceAllString(prefix, ""))
+	prefix = strings.TrimSpace(reKoMktParens.ReplaceAllString(prefix, ""))
+	prefix = strings.TrimSpace(reTrailingKoMktLabel.ReplaceAllString(prefix, ""))
+	if prefix == "" {
+		return
+	}
+	for _, seg := range strings.Split(prefix, ",") {
+		seg = strings.TrimSpace(reTrailingKoMktLabel.ReplaceAllString(strings.TrimSpace(seg), ""))
+		if seg == "" {
+			continue
+		}
+		if pMatches := reParensTicker.FindAllStringSubmatch(seg, -1); len(pMatches) > 0 {
+			for _, pm := range pMatches {
+				add(pm[1], true)
+			}
+			continue
+		}
+		if reExactBareTicker.MatchString(seg) {
+			add(seg, false)
+		}
+	}
 }
 
 // extractDelistFuturesAssetsFromBody 按分句切分币安批量合约下架正文，仅从含下架/平仓/结算语义且不含“保留/不受影响”的子句提取 XXXUSDT，
